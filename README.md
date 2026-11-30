@@ -1,5 +1,19 @@
 # DeskBot-S3
 
+> **English summary** — A desktop companion robot built on ESP32-S3.
+>
+> - **Presence detection** — dims or turns off the PC screen (DDC/CI) when you leave the desk
+> - **Voice chat** — local faster-whisper ASR → LLM → edge-tts, audio streamed to the board over Wi-Fi
+> - **Object recognition** — say "what is this?" and a camera frame is sent to a vision model
+> - **Hardware** — ESP32-S3-N16R8 (16MB flash + 8MB PSRAM) · OV3660 · INMP441 · MAX98357A · SPI LCD
+> - **PC side** — Python 3.11+ · tkinter · faster-whisper · edge-tts · bleak
+> - **Quick start** — flash the firmware → `pip install -r pc_controller/requirements.txt` → run `启动桌面控屏助手.bat`
+> - **Prebuilt Windows app** — see [Releases](../../releases)
+>
+> *Detailed documentation below is written in Chinese.*
+
+---
+
 一个跑在 **ESP32-S3** 上的桌面小机器人：能看（人脸/在座检测 + 拍照识物）、能听、能说，
 并联动 PC 端做屏幕亮度/息屏控制。
 
