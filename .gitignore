@@ -1,0 +1,52 @@
+# ============================================================
+# 编译 / 打包产物（都能重新生成，绝不入库）
+# ============================================================
+deskbot_s3_firmware/build/
+deskbot_s3_firmware/build_log.txt
+pc_controller/build/
+pc_controller/dist/
+pc_controller/*.spec
+pc_controller/build_*.log
+__pycache__/
+*.pyc
+# VSCode 个人配置（里面是绝对路径，别人 clone 用不了）
+.vscode/
+
+# ============================================================
+# ESP-IDF 托管组件：由 idf.py 按 dependencies.lock 自动下载，
+# 提交进去会有 1200+ 文件，且容易和 idf_component.yml 版本打架。
+# 注意：managed_components 里的 sccb-ng.c 被手工改过（OV3660 出图修复），
+# 改动另存为 deskbot_s3_firmware/patches/sccb-ng.patch，重新下载后需打补丁。
+# ============================================================
+deskbot_s3_firmware/managed_components/
+managed_components/*/test/
+
+# ============================================================
+# 运行时产物
+# ============================================================
+pc_controller/latest_snap.jpg
+pc_controller/debug_audio/
+# 语音识别模型（体积太大，程序会在首次使用/切换时自动下载）
+pc_controller/models/
+
+# 本机配置里有明文 API Key，绝对不能进公开仓库！
+# 克隆后复制 config.example.json 改名为 config.json 再填自己的 Key。
+pc_controller/config.json
+pc_controller/config.json.bak
+
+# ============================================================
+# 出厂固件备份（7MB，含整机原始镜像，不随开源仓库分发）
+# ============================================================
+00_Factory_Backup/
+
+# ============================================================
+# Agent交接文档
+# ============================================================
+HANDOFF_交接文档.md
+WIFI问题深度排查交接.md
+
+# ============================================================
+# 打包脚本：exe 由维护者本地打好后挂到 Release，仓库只放源码
+# 注意：gitignore 的路径分隔符必须是正斜杠 / ，写反斜杠 \ 不会生效
+# ============================================================
+pc_controller/打包exe.bat

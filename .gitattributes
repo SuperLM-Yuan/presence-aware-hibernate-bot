@@ -1,0 +1,14 @@
+# 语音识别模型（faster-whisper）【不随仓库分发】
+#
+# 原因：模型太大（small 约 464MB，medium 约 1.5GB），远超 GitHub 单文件 100MB 限制；
+#      走 Git LFS 会吃掉免费 1GB 额度，clone 也很慢。
+#
+# 当前做法（已写入程序，用户无感）：
+#   1. 首次打开控制软件会弹窗询问是否下载模型（默认推荐 small）；
+#   2. 在「本地语音识别模型」下拉框切换时自动检测本地是否存在，
+#      不存在就提示下载（走 hf-mirror.com 国内镜像，只下这一次）。
+#   3. 模型统一存放于 pc_controller/models/faster-whisper-<size>/。
+#
+# 若以后确实想让模型跟仓库走，把 .gitignore 里的 pc_controller/models/ 删掉，
+# 并取消下面这行的注释：
+# pc_controller/models/** filter=lfs diff=lfs merge=lfs -text

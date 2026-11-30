@@ -1,0 +1,20 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "display_ui.cpp"
+        "link_manager.cpp"
+        "voice_audio.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_lcd
+        esp_wifi
+        esp_event
+        esp_netif
+        nvs_flash
+        bt
+        json
+        driver
+        esp_timer
+        espressif__esp32-camera
+        espressif__human_face_detect
+)

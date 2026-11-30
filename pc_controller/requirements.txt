@@ -1,0 +1,13 @@
+requests>=2.31
+psutil>=5.9
+pillow>=10.0
+pyserial>=3.5
+bleak>=0.22
+edge-tts>=6.1
+miniaudio>=1.60
+faster-whisper>=1.0
+numpy>=1.26
+huggingface_hub>=0.23
+
+# 可选：想让语音识别走 CUDA（快 20 倍以上），再装这两个（约 1GB）
+#   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
