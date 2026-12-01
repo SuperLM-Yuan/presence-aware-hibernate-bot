@@ -331,9 +331,49 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> io.BytesIO
     return buf
 
 
+class _RobotVoiceConn:
+    """单台机器人的 TCP 19528 语音与视觉连接。"""
+    def __init__(self, ip: str, name: str):
+        self.ip = ip
+        self.name = name or ip
+        self.sock = None
+        self.connected = False
+        self.stop_flag = False
+        self.tx_lock = threading.Lock()
+        self.snap_event = threading.Event()
+        self.snap_bytes = b""
+        self.mic_bytes = 0
+        self.mic_log_t = time.time()
+
+    def close(self):
+        s = self.sock
+        self.sock = None
+        self.connected = False
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def send_packet(self, pkt_type: int, payload: bytes = b"") -> bool:
+        with self.tx_lock:
+            s = self.sock
+            if not s or not self.connected:
+                return False
+            try:
+                hdr = struct.pack("<BI", pkt_type, len(payload))
+                s.sendall(hdr)
+                if payload:
+                    s.sendall(payload)
+                return True
+            except Exception:
+                return False
+
+
 class AiVoiceGateway:
     def __init__(self, get_cfg_fn, on_log, on_status, on_chat, on_snapshot):
         """
+        支持单机与多机同时连接（多台机器人共享同一个本地 faster-whisper 模型，零额外显存占用）。
         get_cfg_fn: () -> dict (ai_enabled, ai_base_url, ai_api_key, ai_model,
                                 wake_words, free_talk, tts_voice, tts_volume, asr_model)
         on_log: (str) -> None
@@ -348,50 +388,82 @@ class AiVoiceGateway:
         self.on_snapshot = on_snapshot
 
         self.running = True
-        self.device_ip = ""
-        self._ip_lock = threading.Lock()
+        self._conns_lock = threading.Lock()
+        self._conns = {}        # ip -> _RobotVoiceConn
+        self.device_ip = ""     # 当前主目标 IP（兼容旧接口与手动提问默认目标）
 
-        self.sock = None
-        self.connected = False
-        self._tx_lock = threading.Lock()
-
-        self._snap_event = threading.Event()
-        self._snap_bytes = b""
-
-        self._audio_q = queue.Queue(maxsize=4)
-        self._tts_q = queue.Queue(maxsize=2)   # 播报队列：让识别线程不必等 TTS 播完
-        self._mic_bytes = 0
-        self._mic_log_t = time.time()
+        self._audio_q = queue.Queue(maxsize=6)  # items: (ip, name, pcm_bytes)
+        self._tts_q = queue.Queue(maxsize=4)    # items: (ip, text, voice, vol)
         self._asr_model = None
         self._asr_model_name = ""
         self._asr_lock = threading.Lock()
         self._asr_cool_until = 0.0
 
-        self._history = []  # list of {"role": ..., "content": ...}
-        self._followup_until = 0.0
+        self._history = []      # 共享对话上下文
+        self._followup_until = {}  # ip -> timestamp
         self._busy = False
 
         self.last_jpg_path = os.path.join(APP_DIR, "latest_snap.jpg")
 
+    @property
+    def connected(self) -> bool:
+        with self._conns_lock:
+            return any(c.connected for c in self._conns.values())
+
+    def connected_ips(self):
+        with self._conns_lock:
+            return {ip for ip, c in self._conns.items() if c.connected}
+
+    def _get_conn(self, ip: str = ""):
+        with self._conns_lock:
+            if ip and ip in self._conns:
+                return self._conns[ip]
+            if self.device_ip and self.device_ip in self._conns and self._conns[self.device_ip].connected:
+                return self._conns[self.device_ip]
+            for c in self._conns.values():
+                if c.connected:
+                    return c
+            return None
+
+    def _refresh_status(self):
+        cfg = self.get_cfg()
+        if not cfg.get("ai_enabled", True):
+            self.on_status("AI 语音网关已暂停", "gray")
+            return
+        with self._conns_lock:
+            total = len(self._conns)
+            live = [c for c in self._conns.values() if c.connected]
+            first = next(iter(self._conns.values()), None)
+        if not total:
+            self.on_status("等待机器人连入同一 Wi-Fi（语音视觉需 Wi-Fi 通道）...", "gray")
+        elif len(live) == 1:
+            c = live[0]
+            self.on_status(f"语音+视觉通道已就绪 ({c.name} · {c.ip}:{VOICE_TCP_PORT})", "green")
+        elif len(live) > 1:
+            names = "、".join(c.name for c in live)
+            self.on_status(f"多机语音通道已就绪（共 {len(live)} 台：{names}）", "green")
+        elif first:
+            self.on_status(f"正在连接 {first.name} ({first.ip}:{VOICE_TCP_PORT}) ...", "#d97706")
+
     def start(self):
-        threading.Thread(target=self._tcp_loop, daemon=True, name="ai_tcp").start()
         threading.Thread(target=self._worker_loop, daemon=True, name="ai_worker").start()
         threading.Thread(target=self._ping_loop, daemon=True, name="ai_ping").start()
         threading.Thread(target=self._preload_asr, daemon=True, name="ai_preload").start()
         threading.Thread(target=self._tts_worker, daemon=True, name="ai_tts").start()
+        self._refresh_status()
 
     def _tts_worker(self):
         """独立线程播报，避免'播完才能处理下一句'。"""
         while self.running:
             try:
-                text, voice, vol = self._tts_q.get(timeout=0.5)
+                ip, text, voice, vol = self._tts_q.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self._speak_to_board(text, voice=voice, volume=vol)
+                self._speak_to_board(ip, text, voice=voice, volume=vol)
             except Exception as e:
                 self.log(f"[TTS] 语音合成/播放失败: {str(e)[:120]}")
-                self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
 
     def reload_asr(self, model_size: str = ""):
         """切换模型后调用：清掉已加载的模型，后台重新加载新的。"""
@@ -413,11 +485,7 @@ class AiVoiceGateway:
         threading.Thread(target=_load, daemon=True, name="asr_reload").start()
 
     def _preload_asr(self):
-        """开机就在后台把语音模型读进内存。
-
-        否则模型要等用户说第一句话时才加载（1.5~3 秒），
-        那段音频已经是噪声/半句话，用户体感就是"开机第一句必定白问"。
-        """
+        """开机就在后台把语音模型读进内存。"""
         time.sleep(0.6)
         try:
             cfg = self.get_cfg()
@@ -427,62 +495,75 @@ class AiVoiceGateway:
             size = cfg.get("asr_model", "base")
             self._ensure_asr(size)
             self.log(f"[ASR] 预加载完成（{size}，{time.time() - t0:.1f}s），现在可以直接说话")
+            self._refresh_status()
         except Exception as e:
             self.log(f"[ASR] 预加载失败: {str(e)[:120]}")
 
     def stop(self):
         self.running = False
-        self._close_sock()
+        with self._conns_lock:
+            for c in self._conns.values():
+                c.stop_flag = True
+                c.close()
+            self._conns.clear()
 
-    def set_device_ip(self, ip: str):
+    def set_targets(self, ip_to_name: dict, primary_ip: str = ""):
+        """设置当前需要维持 TCP 19528 语音通道的机器人集合 {ip: name}。"""
+        clean = {}
+        for ip, name in (ip_to_name or {}).items():
+            ip = (ip or "").strip()
+            if ip and ip != "0.0.0.0":
+                clean[ip] = (name or ip).strip()
+
+        to_start = []
+        with self._conns_lock:
+            for ip in list(self._conns.keys()):
+                if ip not in clean:
+                    c = self._conns.pop(ip)
+                    c.stop_flag = True
+                    c.close()
+                    self.log(f"[AI语音] 已断开 {c.name} ({ip}) 语音通道")
+            for ip, name in clean.items():
+                if ip in self._conns:
+                    self._conns[ip].name = name
+                else:
+                    c = _RobotVoiceConn(ip, name)
+                    self._conns[ip] = c
+                    to_start.append(c)
+            if primary_ip and primary_ip in self._conns:
+                self.device_ip = primary_ip
+            elif self.device_ip not in self._conns:
+                self.device_ip = next(iter(self._conns.keys()), "")
+
+        for c in to_start:
+            self.log(f"[AI语音] 正在建立 {c.name} ({c.ip}:{VOICE_TCP_PORT}) 语音视觉通道...")
+            threading.Thread(target=self._conn_tcp_loop, args=(c,), daemon=True, name=f"ai_tcp_{c.ip}").start()
+        self._refresh_status()
+
+    def set_device_ip(self, ip: str, name: str = ""):
         ip = (ip or "").strip()
-        if ip == "0.0.0.0":
-            ip = ""
-        with self._ip_lock:
-            if ip == self.device_ip:
-                return
-            self.device_ip = ip
-        self._close_sock()
-        if ip:
-            self.log(f"[AI语音] 语音视觉通道改连 {ip}:{VOICE_TCP_PORT}")
+        if not ip or ip == "0.0.0.0":
+            self.set_targets({})
+        else:
+            self.set_targets({ip: name or ip}, primary_ip=ip)
 
     def clear_history(self):
         self._history.clear()
         self.on_chat("sys", "已清空上下文记忆")
 
     # ---------------- TCP 协议收发 ----------------
-    def _close_sock(self):
-        s = self.sock
-        self.sock = None
-        self.connected = False
-        if s:
-            try:
-                s.close()
-            except Exception:
-                pass
+    def _send_packet_to(self, ip: str, pkt_type: int, payload: bytes = b"") -> bool:
+        c = self._get_conn(ip)
+        return c.send_packet(pkt_type, payload) if c else False
 
-    def _send_packet(self, pkt_type: int, payload: bytes = b"") -> bool:
-        with self._tx_lock:
-            s = self.sock
-            if not s or not self.connected:
-                return False
-            try:
-                hdr = struct.pack("<BI", pkt_type, len(payload))
-                s.sendall(hdr)
-                if payload:
-                    s.sendall(payload)
-                return True
-            except Exception:
-                return False
-
-    def _recv_exact(self, s: socket.socket, n: int):
+    def _recv_exact(self, c: _RobotVoiceConn, s: socket.socket, n: int):
         buf = bytearray()
         while len(buf) < n:
+            if not self.running or c.stop_flag:
+                return None
             try:
                 chunk = s.recv(n - len(buf))
             except socket.timeout:
-                if not self.running:
-                    return None
                 continue
             except Exception:
                 return None
@@ -494,43 +575,42 @@ class AiVoiceGateway:
     def _ping_loop(self):
         while self.running:
             time.sleep(8.0)
-            if self.connected:
-                self._send_packet(PKT_PING, b"")
+            with self._conns_lock:
+                conns = list(self._conns.values())
+            for c in conns:
+                if c.connected and not c.stop_flag:
+                    c.send_packet(PKT_PING, b"")
 
-    def _tcp_loop(self):
-        while self.running:
+    def _conn_tcp_loop(self, c: _RobotVoiceConn):
+        while self.running and not c.stop_flag:
             cfg = self.get_cfg()
             if not cfg.get("ai_enabled", True):
-                if self.connected:
-                    self._close_sock()
-                    self.on_status("AI 语音网关已暂停", "gray")
+                if c.connected:
+                    c.close()
+                    self._refresh_status()
                 time.sleep(1.5)
                 continue
 
-            with self._ip_lock:
-                ip = self.device_ip
-            if not ip:
-                self.on_status("等待设备连入 Wi-Fi / 热点（语音视觉需 Wi-Fi 高速通道）...", "gray")
-                time.sleep(2.0)
-                continue
-
             try:
-                self.on_status(f"正在连接 {ip}:{VOICE_TCP_PORT} ...", "#d97706")
+                self._refresh_status()
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(5.0)
-                s.connect((ip, VOICE_TCP_PORT))
+                s.connect((c.ip, VOICE_TCP_PORT))
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.settimeout(2.0)
-                self.sock = s
-                self.connected = True
-                self.log(f"[AI语音] 已直连小板语音视觉通道 {ip}:{VOICE_TCP_PORT}!")
-                self.on_status(f"语音+视觉通道已就绪 ({ip}:{VOICE_TCP_PORT})", "green")
+                s.settimeout(1.5)
+                if c.stop_flag or not self.running:
+                    s.close()
+                    break
+                c.sock = s
+                c.connected = True
+                self.log(f"[AI语音] 已直连 {c.name} 语音视觉通道 {c.ip}:{VOICE_TCP_PORT}!")
+                self._refresh_status()
 
                 mic_buf = bytearray()
-                while self.running and self.connected:
+                while self.running and not c.stop_flag and c.connected:
                     if not self.get_cfg().get("ai_enabled", True):
                         break
-                    hdr = self._recv_exact(s, 5)
+                    hdr = self._recv_exact(c, s, 5)
                     if not hdr:
                         break
                     pkt_type, length = struct.unpack("<BI", hdr)
@@ -538,58 +618,61 @@ class AiVoiceGateway:
                     if length > 0:
                         if length > 2 * 1024 * 1024:
                             break
-                        payload = self._recv_exact(s, length)
+                        payload = self._recv_exact(c, s, length)
                         if payload is None:
                             break
 
                     if pkt_type == PKT_MIC_PCM:
                         if len(mic_buf) < 16000 * 2 * 12:
                             mic_buf.extend(payload)
-                        self._mic_bytes += len(payload)
+                        c.mic_bytes += len(payload)
                         nowt = time.time()
-                        if nowt - self._mic_log_t >= 1.5:
-                            kbs = self._mic_bytes / 1024.0 / max(0.001, nowt - self._mic_log_t)
-                            self.log(f"[语音] 板子上行音频 {kbs:.1f} KB/s，本段已累积 {len(mic_buf) / 32000.0:.1f}s")
-                            self._mic_bytes = 0
-                            self._mic_log_t = nowt
+                        if nowt - c.mic_log_t >= 1.5:
+                            kbs = c.mic_bytes / 1024.0 / max(0.001, nowt - c.mic_log_t)
+                            self.log(f"[语音][{c.name}] 上行音频 {kbs:.1f} KB/s，本段已累积 {len(mic_buf) / 32000.0:.1f}s")
+                            c.mic_bytes = 0
+                            c.mic_log_t = nowt
                     elif pkt_type == PKT_MIC_END:
                         dur = len(mic_buf) / 32000.0
-                        if len(mic_buf) >= 16000 * 2 * 0.45:  # 至少 0.45 秒有效音频
+                        if len(mic_buf) >= 16000 * 2 * 0.45:
                             pcm_copy = bytes(mic_buf)
                             _save_debug_wav(pcm_copy)
                             try:
-                                self._audio_q.put_nowait(pcm_copy)
-                                self.log(f"[语音] 语音段结束（{dur:.1f}s），送去识别…")
+                                self._audio_q.put_nowait((c.ip, c.name, pcm_copy))
+                                self.log(f"[语音][{c.name}] 语音段结束（{dur:.1f}s），送去识别…")
                             except queue.Full:
-                                self.log("[语音] 识别队列满，丢弃这一段")
+                                self.log(f"[语音][{c.name}] 识别队列满，丢弃这一段")
                         else:
-                            self.log(f"[语音] 语音段过短（{dur:.2f}s < 0.45s），已丢弃")
+                            self.log(f"[语音][{c.name}] 语音段过短（{dur:.2f}s < 0.45s），已丢弃")
                         mic_buf.clear()
-                        self._mic_bytes = 0
-                        self._mic_log_t = time.time()
+                        c.mic_bytes = 0
+                        c.mic_log_t = time.time()
                     elif pkt_type == PKT_SNAP_JPG:
-                        self._snap_bytes = payload
-                        self._snap_event.set()
+                        c.snap_bytes = payload
+                        c.snap_event.set()
             except Exception as e:
-                if self.connected:
-                    self.log(f"[AI语音] 连接断开: {e}")
+                if not c.stop_flag and self.running:
+                    if c.connected:
+                        self.log(f"[AI语音][{c.name}] 连接断开: {e}")
+                    else:
+                        self.log(f"[AI语音][{c.name}] 连不上语音通道 {c.ip}:{VOICE_TCP_PORT}：{e}")
             finally:
-                was_conn = self.connected
-                self._close_sock()
-                if was_conn:
-                    self.on_status("语音通道已断开，等待重连...", "gray")
-                time.sleep(2.5)
+                c.close()
+                self._refresh_status()
+                if not c.stop_flag and self.running:
+                    time.sleep(2.5)
 
-    # ---------------- 800x600 高清抓拍 ----------------
-    def request_hd_snapshot(self, timeout=6.0) -> bytes:
-        if not self.connected:
+    # ---------------- 抓拍 ----------------
+    def request_hd_snapshot(self, timeout=6.0, target_ip: str = "") -> bytes:
+        c = self._get_conn(target_ip)
+        if not c or not c.connected:
             return b""
-        self._snap_bytes = b""
-        self._snap_event.clear()
-        if not self._send_packet(PKT_SNAP_REQ, b""):
+        c.snap_bytes = b""
+        c.snap_event.clear()
+        if not c.send_packet(PKT_SNAP_REQ, b""):
             return b""
-        if self._snap_event.wait(timeout=timeout) and len(self._snap_bytes) > 100:
-            jpg = self._snap_bytes
+        if c.snap_event.wait(timeout=timeout) and len(c.snap_bytes) > 100:
+            jpg = c.snap_bytes
             try:
                 with open(self.last_jpg_path, "wb") as f:
                     f.write(jpg)
@@ -717,7 +800,7 @@ class AiVoiceGateway:
         return text
 
     # ---------------- 唤醒词 & 视觉意图判断 ----------------
-    def _match_wake_word(self, text: str, wake_words_csv: str, free_talk: bool):
+    def _match_wake_word(self, text: str, wake_words_csv: str, free_talk: bool, ip: str = ""):
         norm = re.sub(r"[\s，。！？,.!?、]+", "", text)
         if not norm:
             return False, ""
@@ -725,21 +808,19 @@ class AiVoiceGateway:
             if h in norm:
                 return False, ""
 
-        # 免唤醒直聊 或 处于 18 秒连续追问窗口内
-        if free_talk or time.time() < self._followup_until:
+        # 免唤醒直聊 或 处于该机器人的 18 秒连续追问窗口内
+        if free_talk or time.time() < self._followup_until.get(ip, 0.0):
             return True, text
 
         words = [w.strip() for w in re.split(r"[,，;；\s]+", wake_words_csv) if w.strip()]
         if not words:
             words = ["小智"]
-        # 为 "小智" 补充常见同音字，大幅提高唤醒成功率
         expanded = list(words)
         if any("小智" in w for w in words):
             expanded.extend(["小志", "小治", "小知", "小只", "小纸", "肖智"])
 
         for w in expanded:
             if w in norm:
-                # 去掉唤醒词本身，保留后面的真实问题
                 cleaned = re.sub(re.escape(w), "", text, count=1).lstrip("，,。！!？?、 ")
                 return True, cleaned if cleaned else "你好"
         return False, ""
@@ -805,11 +886,12 @@ class AiVoiceGateway:
         return reply
 
     # ---------------- edge-tts + miniaudio -> 下发小板扬声器 ----------------
-    def _speak_to_board(self, text: str, voice: str, volume: float = 0.85):
+    def _speak_to_board(self, ip: str, text: str, voice: str, volume: float = 0.85):
         if not HAS_TTS:
             self.log("[TTS] 未安装 edge-tts 或 miniaudio，跳过语音播报")
             return
-        if not self.connected:
+        c = self._get_conn(ip)
+        if not c or not c.connected:
             return
         spoken = clean_for_tts(text)
         if not spoken:
@@ -828,7 +910,7 @@ class AiVoiceGateway:
         if not mp3_bytes:
             self.log("[TTS] edge-tts 返回空音频，未下发")
             return
-        self.log(f"[TTS] 合成完成 {len(mp3_bytes) / 1024:.1f}KB / {time.time() - t_syn:.1f}s")
+        self.log(f"[TTS][{c.name}] 合成完成 {len(mp3_bytes) / 1024:.1f}KB / {time.time() - t_syn:.1f}s")
 
         decoded = miniaudio.decode(
             mp3_bytes,
@@ -844,40 +926,36 @@ class AiVoiceGateway:
                 samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
 
         pcm = samples.tobytes()
-        self._send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]))
+        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]))
         chunk_size = 3200  # 100ms @ 16kHz 16-bit mono
         sent_bytes = 0
         broken = False
         t_start = time.time()
         for offset in range(0, len(pcm), chunk_size):
-            if not self.connected:
+            if not c.connected or c.stop_flag:
                 broken = True
                 break
             block = pcm[offset:offset + chunk_size]
-            if not self._send_packet(PKT_SPK_PCM, block):
+            if not c.send_packet(PKT_SPK_PCM, block):
                 broken = True
                 break
             sent_bytes += len(block)
-            # 按"已发出音频时长"节流，只允许超前 150ms（板子缓冲 240ms）。
-            # 之前固定 50ms（2 倍速）会把缓冲灌爆 → i2s write 超时丢块 → 断字 + 电音。
             ahead = sent_bytes / 32000.0 - (time.time() - t_start)
             if ahead > 0.15:
                 time.sleep(ahead - 0.15)
-        self.log(f"[TTS] 已下发 {sent_bytes / 32000:.1f}s 语音到板子扬声器")
+        self.log(f"[TTS][{c.name}] 已下发 {sent_bytes / 32000:.1f}s 语音到扬声器")
         if broken:
-            # 关键：END 发不出去的话板子会永久停在 SPEAKING 状态，
-            # 主动断链让它重连，重连时板子会把 speaking 复位（否则麦克风永远不再上行）。
-            self.log("[TTS] 下发中断，主动断开重连以复位板子播放状态")
-            self._close_sock()
+            self.log(f"[TTS][{c.name}] 下发中断，主动断开重连以复位播放状态")
+            c.close()
             return
-        self._send_packet(PKT_SPK_END, b"")
-        self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+        c.send_packet(PKT_SPK_END, b"")
+        c.send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
 
     # ---------------- 语音与手动提问统一处理流水线 ----------------
     def _worker_loop(self):
         while self.running:
             try:
-                pcm_bytes = self._audio_q.get(timeout=0.5)
+                ip, name, pcm_bytes = self._audio_q.get(timeout=0.5)
             except queue.Empty:
                 continue
 
@@ -891,87 +969,87 @@ class AiVoiceGateway:
                 text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
                 dt = time.time() - t0
                 if not text:
-                    self.log(f"[ASR] ({dt:.1f}s) 没识别出文字（说话太轻/噪音/模型未就绪），已忽略")
+                    self.log(f"[ASR][{name}] ({dt:.1f}s) 没识别出文字（说话太轻/噪音/模型未就绪），已忽略")
                     continue
-                self.log(f"[ASR] ({dt:.1f}s) 听到: {text}")
+                self.log(f"[ASR][{name}] ({dt:.1f}s) 听到: {text}")
 
                 triggered, query = self._match_wake_word(
                     text,
                     cfg.get("wake_words", "小智,你好小智,机器人"),
                     bool(cfg.get("free_talk", False)),
+                    ip=ip,
                 )
                 if not triggered:
-                    self.log(f"[ASR] 忽略（未命中唤醒词/疑似幻觉）: {text}")
+                    self.log(f"[ASR][{name}] 忽略（未命中唤醒词/疑似幻觉）: {text}")
                     continue
 
                 need_cam = self._needs_vision(query)
-                self._process_query(query, with_photo=need_cam, speak=True)
+                self._process_query(query, with_photo=need_cam, speak=True, target_ip=ip, target_name=name)
             except Exception as e:
-                self.log(f"[AI语音] 处理异常: {e}")
-                self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self.log(f"[AI语音][{name}] 处理异常: {e}")
+                self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
             finally:
                 self._busy = False
 
-    def ask_manual(self, query: str, with_photo: bool = False, speak: bool = True):
+    def ask_manual(self, query: str, with_photo: bool = False, speak: bool = True, target_ip: str = "", target_name: str = ""):
         """从 PC 界面手动发消息或点击「拍照问一问」"""
         def _run():
             if self._busy:
                 self.log("[AI语音] 正在回复上一条消息，请稍候...")
                 return
+            c = self._get_conn(target_ip)
+            use_ip = c.ip if c else target_ip
+            use_name = c.name if c else (target_name or use_ip)
             try:
                 self._busy = True
-                self._process_query(query, with_photo=with_photo, speak=speak)
+                self._process_query(query, with_photo=with_photo, speak=speak, target_ip=use_ip, target_name=use_name)
             except Exception as e:
                 self.log(f"[AI语音] 请求失败: {e}")
                 self.on_chat("sys", f"请求失败: {e}")
-                self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self._send_packet_to(use_ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
             finally:
                 self._busy = False
         threading.Thread(target=_run, daemon=True).start()
 
-    def _process_query(self, query: str, with_photo: bool, speak: bool):
+    def _process_query(self, query: str, with_photo: bool, speak: bool, target_ip: str = "", target_name: str = ""):
         cfg = self.get_cfg()
-        self._send_packet(PKT_AI_STATE, bytes([AI_ST_THINKING]))
+        c = self._get_conn(target_ip)
+        ip = c.ip if c else target_ip
+        name = c.name if c else target_name
+        prefix = f"[{name}] " if (name and len(self._conns) > 1) else ""
+
+        self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_THINKING]))
 
         jpg_bytes = b""
         if with_photo:
-            if self.connected:
-                self.log("[视觉] 正在请求小板抓拍 800x600 高清照片...")
-                self.on_chat("sys", "正在抓拍 800x600 高清画面...")
-                # 板子要把摄像头 deinit→重初始化成 SVGA JPEG→拍 3 帧→再切回 QVGA，
-                # 实测要 4~8 秒，6 秒必超时（这就是"说看看这个但不会自动拍照"的原因）。
-                jpg_bytes = self.request_hd_snapshot(timeout=15.0)
+            if c and c.connected:
+                self.log(f"[视觉]{prefix}正在请求抓拍照片...")
+                self.on_chat("sys", f"{prefix}正在抓拍画面...")
+                jpg_bytes = self.request_hd_snapshot(timeout=10.0, target_ip=ip)
                 if jpg_bytes:
-                    self.log(f"[视觉] 抓拍成功 ({len(jpg_bytes) / 1024:.1f} KB JPEG)")
+                    self.log(f"[视觉]{prefix}抓拍成功 ({len(jpg_bytes) / 1024:.1f} KB JPEG)")
                 else:
-                    self.log("[视觉] 抓拍超时，降级为纯文本对话")
+                    self.log(f"[视觉]{prefix}抓拍超时，降级为纯文本对话")
             else:
                 self.on_chat("sys", "设备未连 Wi-Fi 语音通道，无法抓拍照片，改为纯文本对话")
 
-        tag = " [附800x600照片]" if jpg_bytes else ""
-        self.on_chat("user", f"{query}{tag}")
+        tag = " [附照片]" if jpg_bytes else ""
+        self.on_chat("user", f"{prefix}{query}{tag}")
 
         t0 = time.time()
         reply = self._call_llm(query, jpg_bytes, cfg)
         dt = time.time() - t0
-        self.log(f"[AI] ({dt:.1f}s) 回复: {reply}")
-        self.on_chat("ai", reply)
+        self.log(f"[AI]{prefix}({dt:.1f}s) 回复: {reply}")
+        self.on_chat("ai", f"{prefix}{reply}")
 
-        if speak and self.connected:
-            # 只播最新一句：板子是半双工，排队播两条不相关的回复会让用户完全错乱
+        if speak and c and c.connected:
             try:
-                while True:
-                    self._tts_q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._tts_q.put_nowait((reply,
+                self._tts_q.put_nowait((ip, reply,
                                         cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural"),
                                         float(cfg.get("tts_volume", 0.85))))
             except queue.Full:
-                self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
         else:
-            self._send_packet(PKT_AI_STATE, bytes([AI_ST_IDLE]))
+            self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
 
-        # 开启 18 秒连续追问窗口（接下来 18 秒内无需再喊“小智”）
-        self._followup_until = time.time() + 18.0
+        self._followup_until[ip] = time.time() + 18.0

@@ -88,12 +88,19 @@ private:
     char setup_ble_name_[32] = "";
     bool setup_ap_ = false;
     bool ap_netif_ready_ = false;
+    bool portal_holding_sta_ = false;
     bool quiet_disconnect_ = false;
     int sta_fail_streak_ = 0;
     int64_t setup_ap_stop_ms_ = 0;
     int64_t setup_reopen_after_ms_ = 0;
 
+    volatile bool pending_wifi_flag_ = false;
+    char pending_ssid_[33] = "";
+    char pending_pass_[65] = "";
+
     void load_identity_and_wifi();
+    void commit_pending_wifi();
+    void cache_nearby_ssids();
     bool configure_setup_ap();
     void reopen_setup_ap();
     void stop_setup_ap();

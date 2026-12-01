@@ -4,6 +4,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
@@ -28,6 +29,7 @@ static const char *TAG = "LINK_MGR";
 static const char *FW_VER = "1.0.1";
 static constexpr int UDP_PORT = 19527;
 static LinkManager *g_link = nullptr;
+static esp_netif_t *s_ap_netif = nullptr;
 static uint16_t g_nus_tx_val_handle = 0;
 static uint8_t g_ble_addr_type = 0;
 
@@ -392,8 +394,11 @@ void LinkManager::start_wifi_link() {
     g_has_wifi_ssid = (wifi_ssid_[0] != '\0');
     if (g_has_wifi_ssid) wifi_state_ = 1;
 
-    // 已经有保存的网络时先只做 STA，避免配网热点把信道锁死、导致连不上原来的热点。
-    // 连不上再打开配网热点。
+    if (!s_ap_netif) s_ap_netif = esp_netif_create_default_wifi_ap();
+    ap_netif_ready_ = (s_ap_netif != nullptr);
+
+    // 已经有保存的网络时先只做 STA。连不上再打开配网热点，并且打开后先停掉 STA，
+    // 否则扫信道会把热点的网页通道占掉，手机连上了也打不开页面。
     if (!g_has_wifi_ssid) {
         if (!configure_setup_ap()) esp_wifi_set_mode(WIFI_MODE_STA);
     } else {
@@ -441,20 +446,44 @@ void LinkManager::start_wifi_link() {
 
         struct UdpCtx { LinkManager *mgr; int *sock; uint32_t *pc_ip; };
         auto *ctx = new UdpCtx{this, &udp_sock_, &pc_ip_be_};
-        xTaskCreate(udp_rx_task, "udp_rx", 4096, ctx, 4, nullptr);
+        if (xTaskCreatePinnedToCoreWithCaps(udp_rx_task, "udp_rx", 4096, ctx, 4, nullptr, 0,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            xTaskCreate(udp_rx_task, "udp_rx", 3584, ctx, 4, nullptr);
+        }
     }
 }
 
+static portMUX_TYPE g_wifi_mux = portMUX_INITIALIZER_UNLOCKED;
+
 void LinkManager::apply_wifi_credentials(const char *ssid, const char *pass) {
+    // 只写内存待办队列，绝不在 BLE / PSRAM-stack HTTP 任务里直接写 NVS Flash！
+    portENTER_CRITICAL(&g_wifi_mux);
+    snprintf(pending_ssid_, sizeof(pending_ssid_), "%s", ssid ? ssid : "");
+    snprintf(pending_pass_, sizeof(pending_pass_), "%s", pass ? pass : "");
+    pending_wifi_flag_ = true;
+    portEXIT_CRITICAL(&g_wifi_mux);
+    set_wifi_diag("已收到配网请求，正在连接...");
+}
+
+void LinkManager::commit_pending_wifi() {
+    if (!pending_wifi_flag_) return;
+    char ssid[33];
+    char pass[65];
+    portENTER_CRITICAL(&g_wifi_mux);
+    snprintf(ssid, sizeof(ssid), "%s", pending_ssid_);
+    snprintf(pass, sizeof(pass), "%s", pending_pass_);
+    pending_wifi_flag_ = false;
+    portEXIT_CRITICAL(&g_wifi_mux);
+
     nvs_handle_t h;
     if (nvs_open("deskbot", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "ssid", ssid ? ssid : "");
-        nvs_set_str(h, "pass", pass ? pass : "");
+        nvs_set_str(h, "ssid", ssid);
+        nvs_set_str(h, "pass", pass);
         nvs_commit(h);
         nvs_close(h);
     }
-    snprintf(wifi_ssid_, sizeof(wifi_ssid_), "%s", ssid ? ssid : "");
-    snprintf(wifi_pass_, sizeof(wifi_pass_), "%s", pass ? pass : "");
+    snprintf(wifi_ssid_, sizeof(wifi_ssid_), "%s", ssid);
+    snprintf(wifi_pass_, sizeof(wifi_pass_), "%s", pass);
 
     if (!usb_mode_) {
         g_has_wifi_ssid = (wifi_ssid_[0] != '\0');
@@ -462,15 +491,60 @@ void LinkManager::apply_wifi_credentials(const char *ssid, const char *pass) {
         wifi_state_ = g_has_wifi_ssid ? 1 : 0;
         wifi_trying_ = false;
         wifi_busy_fail_cnt_ = 0;
-        wifi_reason_ = 0;
         sta_fail_streak_ = 0;
+        portal_holding_sta_ = false;
         quiet_disconnect_ = true;
-        // disconnect 是异步的：给 1.5s 让状态机回 idle，否则紧接着 set_config/connect 会返回 0x3001
-        wifi_next_try_ms_ = now_ms() + 1500;
+        if (setup_ap_) esp_wifi_set_mode(WIFI_MODE_APSTA);
+        wifi_next_try_ms_ = now_ms() + 1200;
         set_wifi_diag("正在连接你填写的网络");
-        esp_wifi_disconnect(); // 打断可能挂起的连接。原因码 8 是这次主动断开，不要当成失败。
-        ESP_LOGI(TAG, "apply wifi '%s': will connect in 1.5s", wifi_ssid_);
+        esp_wifi_disconnect();
+        ESP_LOGI(TAG, "commit wifi '%s': will connect in 1.2s", wifi_ssid_);
     }
+}
+
+void LinkManager::cache_nearby_ssids() {
+    // 仅在切纯 AP 之前、STA 仍处于开启状态时快速扫描一次，供手机配网页秒开展示
+    wifi_scan_config_t cfg = {};
+    cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    cfg.scan_time.active.min = 50;
+    cfg.scan_time.active.max = 100;
+    if (esp_wifi_scan_start(&cfg, true) != ESP_OK) return;
+    wifi_ap_record_t *rec = (wifi_ap_record_t *)heap_caps_malloc(12 * sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rec) { esp_wifi_clear_ap_list(); return; }
+    uint16_t n = 12;
+    char *buf = (char *)heap_caps_malloc(768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf && esp_wifi_scan_get_ap_records(&n, rec) == ESP_OK) {
+        int used = snprintf(buf, 768, "[");
+        int added = 0;
+        for (int i = 0; i < (int)n && added < 8 && used < 720; ++i) {
+            if (rec[i].ssid[0] == '\0') continue;
+            if (strncmp((const char *)rec[i].ssid, "DeskBot-S3", 10) == 0) continue;
+            bool dup = false;
+            for (int k = 0; k < i; ++k) {
+                if (strcmp((const char *)rec[k].ssid, (const char *)rec[i].ssid) == 0) { dup = true; break; }
+            }
+            if (dup) continue;
+            char clean[33];
+            int j = 0;
+            for (int c = 0; rec[i].ssid[c] && j < 32; ++c) {
+                unsigned char ch = rec[i].ssid[c];
+                if (ch < 0x20 || ch == '"' || ch == '\\') continue;
+                clean[j++] = (char)ch;
+            }
+            clean[j] = '\0';
+            if (!clean[0]) continue;
+            int wr = snprintf(buf + used, 768 - used, "%s{\"s\":\"%s\",\"r\":%d}",
+                              added ? "," : "", clean, (int)rec[i].rssi);
+            if (wr < 0 || used + wr >= 760) break;
+            used += wr;
+            added++;
+        }
+        snprintf(buf + used, 768 - used, "]");
+        portal_set_scan_cache(buf);
+    }
+    esp_wifi_clear_ap_list();
+    if (buf) free(buf);
+    free(rec);
 }
 
 void LinkManager::load_identity_and_wifi() {
@@ -494,11 +568,11 @@ void LinkManager::load_identity_and_wifi() {
 
 bool LinkManager::configure_setup_ap() {
     if (setup_ap_) return true;
-    if (!ap_netif_ready_) {
-        esp_netif_create_default_wifi_ap();
-        ap_netif_ready_ = true;
+    if (!s_ap_netif) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        ap_netif_ready_ = (s_ap_netif != nullptr);
     }
-    esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_AP);
     wifi_config_t apcfg = {};
     snprintf((char *)apcfg.ap.ssid, sizeof(apcfg.ap.ssid), "%s", device_name_);
     apcfg.ap.ssid_len = strlen((char *)apcfg.ap.ssid);
@@ -520,8 +594,14 @@ bool LinkManager::configure_setup_ap() {
 
 void LinkManager::reopen_setup_ap() {
     if (usb_mode_ || setup_ap_) return;
+    quiet_disconnect_ = true;
+    wifi_trying_ = false;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    cache_nearby_ssids();
     if (!configure_setup_ap()) return;
     portal_start(on_portal_wifi);
+    portal_holding_sta_ = true;
     char d[120];
     snprintf(d, sizeof(d), "保存的网络不在，配网热点 %s 已打开", device_name_);
     set_wifi_diag(d);
@@ -609,13 +689,14 @@ void LinkManager::on_wifi_got_ip(const char *ip) {
     set_wifi_state(2, 0);
     set_wifi_diag("已连接");
     sta_fail_streak_ = 0;
-    // 多留几秒，让手机页面先显示“已连上”，再关掉配网热点。
-    if (setup_ap_ && setup_ap_stop_ms_ == 0) setup_ap_stop_ms_ = now_ms() + 8000;
+    // 多留 10 秒，确保手机网页轮询到“配网完成！”绿字后再关闭配网热点
+    if (setup_ap_ && setup_ap_stop_ms_ == 0) setup_ap_stop_ms_ = now_ms() + 10000;
 }
 
-// 由主循环周期调用：推进扫描/连接/超时/退避，全程写诊断字段
+// 由主循环周期调用：推进配网提交/连接/超时/退避，全程写诊断字段
 void LinkManager::wifi_poll() {
-    if (usb_mode_ || !g_has_wifi_ssid) return;
+    commit_pending_wifi();
+    if (usb_mode_ || !g_has_wifi_ssid || portal_holding_sta_) return;
     int64_t now = now_ms();
 
     if (wifi_state_ == 2) { // 已拿到 IP
@@ -695,10 +776,16 @@ void LinkManager::send_udp(const char *json_line) {
 }
 
 void LinkManager::send_ble(const char *json_line) {
-    if (!ble_connected_ || g_nus_tx_val_handle == 0) return;
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(json_line, strlen(json_line));
-    if (om) {
-        ble_gatts_notify_custom(ble_conn_handle_, g_nus_tx_val_handle, om);
+    if (!ble_connected_ || g_nus_tx_val_handle == 0 || !json_line) return;
+    uint16_t mtu = ble_att_mtu(ble_conn_handle_);
+    size_t chunk = (mtu > 23) ? (size_t)(mtu - 3) : 20;
+    if (chunk > 240) chunk = 240;
+    size_t total = strlen(json_line);
+    for (size_t off = 0; off < total; off += chunk) {
+        size_t n = (total - off > chunk) ? chunk : (total - off);
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(json_line + off, n);
+        if (!om) break;
+        if (ble_gatts_notify_custom(ble_conn_handle_, g_nus_tx_val_handle, om) != 0) break;
     }
 }
 

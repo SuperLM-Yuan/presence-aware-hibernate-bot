@@ -56,3 +56,4 @@ pc_controller/打包exe.bat
 # 统一归档到本地 _agent_artifacts/，不入库、可随时删除
 # ============================================================
 _agent_artifacts/
+HANDOFF_2026-12-02_配网发现与语音.md

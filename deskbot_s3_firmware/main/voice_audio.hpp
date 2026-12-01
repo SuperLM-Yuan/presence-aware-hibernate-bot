@@ -10,7 +10,7 @@ enum AiVisualState {
     AI_ST_SPEAKING  = 3,
 };
 
-// Callback invoked when PC requests an 800x600 HD JPEG snapshot.
+// Callback invoked when PC requests a JPEG snapshot.
 // Must allocate *out_buf (caller frees via free()) and return byte length, or 0 on failure.
 typedef size_t (*SnapJpegCallback)(uint8_t **out_buf);
 
@@ -21,8 +21,11 @@ public:
     AiVisualState ai_state() const { return ai_state_; }
     bool client_connected() const { return client_fd_ >= 0; }
     int last_mic_rms() const { return last_rms_; }
-    // 0=麦克风I2S未初始化 1=已就绪（内部DMA内存不足时会静默失败，必须能上报）
-    int mic_ok() const { return rx_chan_ ? 1 : 0; }
+    // 0=I2S未初始化 1=I2S与采集任务均正常 2=I2S成功但采集任务创建失败(内存不足)
+    int mic_ok() const {
+        if (!rx_chan_) return 0;
+        return mic_task_ok_ ? 1 : 2;
+    }
     int spk_ok() const { return tx_chan_ ? 1 : 0; }
     bool in_speech_now() const { return in_speech_; }
 
@@ -38,6 +41,7 @@ private:
     volatile int client_fd_ = -1;
     volatile bool enabled_ = false;
     volatile bool speaking_ = false;
+    volatile bool mic_task_ok_ = false;
     volatile AiVisualState ai_state_ = AI_ST_IDLE;
     volatile int last_rms_ = 0;
     volatile bool in_speech_ = false;
