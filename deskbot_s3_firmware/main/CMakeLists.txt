@@ -3,6 +3,7 @@ idf_component_register(
         "main.cpp"
         "display_ui.cpp"
         "link_manager.cpp"
+        "provision_portal.cpp"
         "voice_audio.cpp"
     INCLUDE_DIRS "."
     REQUIRES

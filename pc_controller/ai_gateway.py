@@ -436,12 +436,15 @@ class AiVoiceGateway:
 
     def set_device_ip(self, ip: str):
         ip = (ip or "").strip()
-        if not ip or ip == "0.0.0.0":
-            return
+        if ip == "0.0.0.0":
+            ip = ""
         with self._ip_lock:
-            if ip != self.device_ip:
-                self.device_ip = ip
-                self.log(f"[AI语音] 检测到设备 Wi-Fi IP: {ip}，准备连接语音视觉通道({VOICE_TCP_PORT})")
+            if ip == self.device_ip:
+                return
+            self.device_ip = ip
+        self._close_sock()
+        if ip:
+            self.log(f"[AI语音] 语音视觉通道改连 {ip}:{VOICE_TCP_PORT}")
 
     def clear_history(self):
         self._history.clear()

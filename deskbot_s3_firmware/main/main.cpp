@@ -650,7 +650,12 @@ extern "C" void app_main(void) {
             last_hb_ms = now_ms;
         }
 
-        if (!g_usb_mode) {
+        if (!g_usb_mode && g_link.setup_ap_active() && g_link.wifi_state() != 2) {
+            g_ui.render_setup(g_link.device_name(), g_link.setup_ble_name(),
+                              g_link.wifi_state() == 0 ? 0 : 1, g_link.wifi_ssid());
+        } else if (!g_usb_mode && g_link.wifi_state() == 1) {
+            g_ui.render_banner("JOINING", g_link.wifi_ssid()[0] ? g_link.wifi_ssid() : "...", rgb565_be(255, 190, 60));
+        } else if (!g_usb_mode) {
             if (page == UI_PAGE_CAMERA) {
                 if (fb) {
                     g_ui.render_camera_preview((const uint16_t *)fb->buf, fb->width, fb->height,

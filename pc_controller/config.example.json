@@ -5,6 +5,8 @@
   "off_mode": "safe_black",
   "guard_input": true,
   "wifi_ssid": "",
+  "devices": [],
+  "active_id": "",
   "start_minimized": true,
   "ai_enabled": true,
   "ai_preset": "智谱 GLM-4V-Flash (免费视觉额度)",

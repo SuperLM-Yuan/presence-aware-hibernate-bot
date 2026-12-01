@@ -3,7 +3,7 @@
 DeskBot-S3 — AI Presence, Voice & Vision Companion (Windows Tray Edition)
 开源通用桌面伴侣、自动控屏与 AI 语音视觉助手：
   - 系统托盘静默运行（不在底部任务栏显示）+ 一键 Windows 开机自启
-  - 三模自动连接：USB 有线串口 / Wi-Fi 局域网与热点 (UDP 19527) / BLE 蓝牙 (DeskBot-S3)
+  - 局域网发现多台机器人（UDP 19527），点选连接；蓝牙只在配网时按需使用
   - 双屏 DDC/CI 硬件亮度调节 + 安全极黑省电 + 空座位背景标定（在座不倒计时、看脸秒唤醒）
   - 阶段 2 AI 语音视觉网关 (TCP 19528)：本地 faster-whisper 唤醒识别 + 800x600 按需高清抓拍识物
     + 本地 Ollama / 云端多模态大模型 + edge-tts 小板扬声器自然播报
@@ -377,18 +377,42 @@ class DisplayController:
 # ============================================================
 UDP_PORT = 19527
 ESP32_USB_VID = 0x303A
-BLE_NAME = "DeskBot-S3"
+BLE_NAME_PREFIX = "DeskBot-S3"
 BLE_NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 BLE_NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+DEVICE_ONLINE_SEC = 8.0
+
+
+def robot_from_packet(msg, source_ip):
+    """从心跳或 announce 里取出一台机器人。不是设备包就返回 None。"""
+    if not isinstance(msg, dict):
+        return None
+    event = msg.get("event")
+    if event not in ("announce", "present", "dim", "off", "wake") and not msg.get("id"):
+        return None
+    ip = str(msg.get("ip") or source_ip or "").strip()
+    if not ip or ip == "0.0.0.0":
+        return None
+    dev_id = str(msg.get("id") or f"ip:{ip}")
+    return {
+        "id": dev_id,
+        "name": str(msg.get("name") or dev_id),
+        "ip": ip,
+        "ver": str(msg.get("ver") or ""),
+    }
 
 
 class TriLinkManager:
-    def __init__(self, on_message, on_status, log_fn, on_wifi_ip=None):
+    def __init__(self, on_message, on_status, log_fn, on_wifi_ip=None, on_presence=None):
         self.on_message = on_message
         self.on_status = on_status
         self.log = log_fn
         self.on_wifi_ip = on_wifi_ip
+        self.on_presence = on_presence
         self.running = True
+        self._probe_lock = threading.Lock()
+        self.probe_ips = set()
+        self._last_discover = 0.0
 
         self.preferred_port = "AUTO"
         self.ser = None
@@ -410,8 +434,6 @@ class TriLinkManager:
     def start(self):
         threading.Thread(target=self._usb_loop, daemon=True).start()
         threading.Thread(target=self._udp_loop, daemon=True).start()
-        if HAS_BLE:
-            threading.Thread(target=self._ble_thread, daemon=True).start()
 
     def stop(self):
         self.running = False
@@ -511,71 +533,114 @@ class TriLinkManager:
         while self.running:
             try:
                 data, addr = sock.recvfrom(2048)
-                first_seen = self.wifi_peer is None or self.wifi_peer[0] != addr[0]
-                self.wifi_peer = addr
-                self.wifi_last_seen = time.time()
-                if first_seen:
-                    self.log(f"[Wi-Fi] 已发现设备: {addr[0]}:{addr[1]}")
-                    if self.on_wifi_ip:
-                        self.on_wifi_ip(addr[0])
-                # 每包都评估一次（内部已去重）：BLE 宽限期到期后能自动把"BLE蓝牙"去掉
-                self._notify_status()
-                for line in data.decode("utf-8", errors="ignore").splitlines():
-                    self._handle_line(line.strip(), f"Wi-Fi({addr[0]})")
+                text = data.decode("utf-8", errors="ignore")
+                selected = bool(self.wifi_peer) and addr[0] == self.wifi_peer[0]
+                if selected:
+                    self.wifi_last_seen = time.time()
+                    self._notify_status()
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not (line.startswith("{") and line.endswith("}")):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if self.on_presence:
+                        self.on_presence(obj, addr[0])
+                    if selected:
+                        ip = obj.get("ip", "")
+                        if ip and self.on_wifi_ip:
+                            self.on_wifi_ip(ip)
+                        self.on_message(obj, f"Wi-Fi({addr[0]})")
+                self._maybe_discover()
             except socket.timeout:
-                if self.wifi_peer and (time.time() - self.wifi_last_seen > 15):
-                    self.log("[Wi-Fi] 心跳超时，已断开")
-                    self.wifi_peer = None
+                self._maybe_discover()
+                now = time.time()
+                if self.wifi_peer and self.wifi_last_seen and (now - self.wifi_last_seen > 15):
+                    self.log("[Wi-Fi] 选中的机器人心跳超时")
+                    self.wifi_last_seen = 0.0
                     self._notify_status()
             except Exception:
                 time.sleep(0.5)
 
-    def _ble_thread(self):
-        self.ble_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.ble_loop)
-        self.ble_loop.run_until_complete(self._ble_main())
+    def set_peer(self, ip):
+        ip = (ip or "").strip()
+        if not ip:
+            self.wifi_peer = None
+            self.wifi_last_seen = 0.0
+        else:
+            self.wifi_peer = (ip, UDP_PORT)
+            self.wifi_last_seen = 0.0
+        self._last_notify_key = None
+        self._notify_status()
 
-    async def _ble_main(self):
-        self.log(f"[BLE] 蓝牙自动发现已就绪 (目标: {BLE_NAME})")
-        while self.running:
-            if (not self.ble_enabled) or self.usb_connected:
-                await asyncio.sleep(2.0)
-                continue
+    def set_probe_ips(self, ips):
+        with self._probe_lock:
+            self.probe_ips = {ip for ip in ips if ip}
+
+    def _maybe_discover(self):
+        now = time.time()
+        if now - self._last_discover < 3.0:
+            return
+        self._last_discover = now
+        self._send_discover()
+
+    def _send_discover(self):
+        if not self.udp_sock:
+            return
+        payload = b'{"cmd":"discover"}\n'
+        try:
+            self.udp_sock.sendto(payload, ("255.255.255.255", UDP_PORT))
+        except Exception:
+            pass
+        with self._probe_lock:
+            ips = list(self.probe_ips)
+        for ip in ips:
             try:
-                dev = await BleakScanner.find_device_by_name(BLE_NAME, timeout=5.0)
-                if not dev:
-                    await asyncio.sleep(2.0)
-                    continue
-                self.log(f"[BLE] 发现 {BLE_NAME} ({dev.address})，正在连接...")
-                async with BleakClient(dev, timeout=10.0) as client:
-                    self.ble_client = client
-                    self.ble_connected = True
-                    self.ble_last_ok = time.time()
-                    self.log(f"[BLE] 已直连 {BLE_NAME}!")
-                    self._notify_status()
+                self.udp_sock.sendto(payload, (ip, UDP_PORT))
+            except Exception:
+                pass
 
-                    def _on_notify(_sender, data: bytearray):
-                        self.ble_rx_buf += data.decode("utf-8", errors="ignore")
-                        while "\n" in self.ble_rx_buf:
-                            line, self.ble_rx_buf = self.ble_rx_buf.split("\n", 1)
-                            self._handle_line(line.strip(), "BLE蓝牙")
+    def provision_over_ble(self, ssid, password):
+        """附近没有已选中的在线机器人时，临时连一次蓝牙把 Wi-Fi 写进去，写完即断开。"""
+        if not HAS_BLE:
+            self.log("[配网] 未安装 bleak，不能用本机蓝牙配网")
+            return False
 
-                    await client.start_notify(BLE_NUS_TX, _on_notify)
-                    while self.running and client.is_connected and self.ble_enabled and (not self.usb_connected):
-                        await asyncio.sleep(0.5)
-                    try:
-                        await client.stop_notify(BLE_NUS_TX)
-                    except Exception:
-                        pass
-            except Exception as e:
-                if self.ble_connected:
-                    self.log(f"[BLE] 连接断开: {e}")
-            finally:
-                self.ble_client = None
-                if self.ble_connected:
-                    self.ble_connected = False
-                    self._notify_status()
-                await asyncio.sleep(2.5)
+        async def _once():
+            found = None
+            devices = await BleakScanner.discover(timeout=6.0)
+            for dev in devices:
+                name = getattr(dev, "name", None) or ""
+                if name.startswith(BLE_NAME_PREFIX) and ("Setup" in name or found is None):
+                    found = dev
+                    if "Setup" in name:
+                        break
+            if not found:
+                return None
+            payload = (json.dumps({"cmd": "set_wifi", "ssid": ssid, "pass": password}, separators=(",", ":")) + "\n").encode("utf-8")
+            self.log(f"[BLE] 发现 {found.name}，正在写入 Wi-Fi...")
+            async with BleakClient(found, timeout=12.0) as client:
+                try:
+                    mtu = int(getattr(client, "mtu_size", 23) or 23)
+                except Exception:
+                    mtu = 23
+                step = max(20, mtu - 3)
+                for i in range(0, len(payload), step):
+                    await client.write_gatt_char(BLE_NUS_RX, payload[i:i + step], response=True)
+            return found.name
+
+        try:
+            name = asyncio.run(_once())
+        except Exception as e:
+            self.log(f"[BLE] 配网失败: {e}")
+            return False
+        if not name:
+            self.log("[配网] 附近没有搜到 DeskBot 蓝牙。也可以用手机连接开放热点 DeskBot-S3-，浏览器会弹出配网页。")
+            return False
+        self.log(f"[配网] 已通过蓝牙 {name} 写入 Wi-Fi：{ssid}")
+        return True
 
     def _handle_line(self, text, source):
         if text.startswith("{") and text.endswith("}"):
@@ -628,18 +693,17 @@ class TriLinkManager:
         active = []
         if self.usb_connected:
             active.append(f"USB有线({self.usb_port_name})")
-        if self.wifi_peer:
+        fresh_wifi = bool(self.wifi_peer) and self.wifi_last_seen and (time.time() - self.wifi_last_seen < 15)
+        if fresh_wifi:
             active.append(f"Wi-Fi({self.wifi_peer[0]})")
         if self.ble_connected:
             active.append("BLE蓝牙")
-        elif time.time() - getattr(self, "ble_last_ok", 0) < 5.0:
-            # 宽限期：BLE 链路瞬时抖动（client.is_connected 变 False）时不要立刻把这几个字摘掉，
-            # 否则文字会在"有 BLE / 无 BLE"之间反复横跳（用户看到的就是一闪一闪）。
-            active.append("BLE蓝牙")
         if active:
             text, color, conn = "已连接: " + " + ".join(active), "green", True
+        elif self.wifi_peer:
+            text, color, conn = f"已选择 {self.wifi_peer[0]}，等待它出现在局域网...", "#d97706", False
         else:
-            text, color, conn = "等待 DeskBot-S3 连接 (USB / Wi-Fi / BLE)...", "gray", False
+            text, color, conn = "还没有选择机器人。配好网后，它会出现在下面的列表里。", "gray", False
         # 去重：文本没变就不要再 config 一次。
         # 否则心跳/串口/BLE 的每一次状态回调都会重绘这行 Label，
         # 用户看到的就是"文字没变却一直在闪"。
@@ -656,7 +720,7 @@ class DeskBotApp:
     def __init__(self, root, start_hidden=False):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("800x760")
+        self.root.geometry("800x900")
 
         self.cfg = load_config()
         self.log_q = queue.Queue()
@@ -697,11 +761,28 @@ class DeskBotApp:
             on_snapshot=self.on_ai_snapshot,
         )
 
+        self.devices = {}
+        self._dev_lock = threading.Lock()
+        self._dev_sig = None
+        self.active_id = str(self.cfg.get("active_id") or "")
+        for item in self.cfg.get("devices") or []:
+            if isinstance(item, dict) and item.get("id"):
+                rec = {
+                    "id": str(item.get("id")),
+                    "name": str(item.get("name") or item.get("id")),
+                    "ip": str(item.get("ip") or ""),
+                    "note": str(item.get("note") or ""),
+                    "ver": str(item.get("ver") or ""),
+                    "last_seen": 0.0,
+                }
+                self.devices[rec["id"]] = rec
+
         self.link = TriLinkManager(
             on_message=self.on_device_msg,
             on_status=self.on_link_status,
             log_fn=self.log,
             on_wifi_ip=self.ai.set_device_ip,
+            on_presence=self.on_robot_seen,
         )
 
         self.suppress_until = time.time() + 10.0
@@ -718,6 +799,11 @@ class DeskBotApp:
         if start_hidden and HAS_TRAY:
             self.root.withdraw()
 
+        self._sync_probe_ips()
+        if self.active_id in self.devices and self.devices[self.active_id].get("ip"):
+            ip = self.devices[self.active_id]["ip"]
+            self.link.set_peer(ip)
+            self.ai.set_device_ip(ip)
         self.link.start()
         self.ai.start()
         self._refresh_monitors_ui()
@@ -773,11 +859,38 @@ class DeskBotApp:
         frm_status = ttk.LabelFrame(parent, text="连接与在座感知状态", padding=8)
         frm_status.pack(fill="x", **pad)
 
-        self.lbl_conn = ttk.Label(frm_status, text="等待 DeskBot-S3 连接 (USB / Wi-Fi / BLE)...", font=("微软雅黑", 10, "bold"))
+        self.lbl_conn = ttk.Label(frm_status, text="还没有选择机器人。配好网后，它会出现在下面的列表里。", font=("微软雅黑", 10, "bold"))
         self.lbl_conn.pack(anchor="w")
 
         self.lbl_face = ttk.Label(frm_status, text="感知状态：尚未收到数据", font=("微软雅黑", 10))
         self.lbl_face.pack(anchor="w", pady=(2, 0))
+
+        frm_dev = ttk.LabelFrame(parent, text="局域网里的机器人", padding=8)
+        frm_dev.pack(fill="x", **pad)
+        ttk.Label(
+            frm_dev,
+            text="第一次使用：手机蓝牙搜 DeskBot-S3-Setup，或连接开放热点 DeskBot-S3-（屏幕上有完整名字）。连上热点后浏览器会打开配网页。配好后，机器人会出现在这个列表里，点一下再连接。以后要加别的机器人，同样配网，或手动填 IP。",
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+        cols = ("name", "ip", "note", "state")
+        self.tree_dev = ttk.Treeview(frm_dev, columns=cols, show="headings", height=4)
+        for col, title, width in (
+            ("name", "名称", 180),
+            ("ip", "IP", 140),
+            ("note", "备注", 180),
+            ("state", "状态", 80),
+        ):
+            self.tree_dev.heading(col, text=title)
+            self.tree_dev.column(col, width=width, anchor="w")
+        self.tree_dev.pack(fill="x")
+        dev_btns = ttk.Frame(frm_dev)
+        dev_btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(dev_btns, text="连接选中", command=self._connect_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="断开", command=self._disconnect_robot).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="手动添加", command=self._add_robot).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="改备注", command=self._rename_robot).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="删除", command=self._delete_robot).pack(side="left")
 
         # 2. 连接方式（按钮单独一格，不再受状态文字宽度影响）
         frm_top = ttk.LabelFrame(parent, text="连接方式 / 串口", padding=8)
@@ -1206,6 +1319,8 @@ class DeskBotApp:
             "off_mode": self.off_mode_var.get(),
             "guard_input": bool(self.guard_input_var.get()),
             "wifi_ssid": self.ssid_var.get().strip(),
+            "devices": self._device_snapshots(),
+            "active_id": self.active_id,
             "ai_enabled": bool(self.ai_enabled_var.get()),
             "ai_preset": self.ai_preset_var.get(),
             "ai_base_url": self.ai_base_url_var.get().strip(),
@@ -1263,6 +1378,232 @@ class DeskBotApp:
         else:
             messagebox.showwarning("未连接", "尚未连接到设备，也可直接长按设备 BOOT 键 3 秒切换模式！")
 
+    def _device_snapshots(self):
+        with self._dev_lock:
+            return [
+                {
+                    "id": rec["id"],
+                    "name": rec.get("name") or rec["id"],
+                    "ip": rec.get("ip") or "",
+                    "note": rec.get("note") or "",
+                    "ver": rec.get("ver") or "",
+                }
+                for rec in self.devices.values()
+            ]
+
+    def _sync_probe_ips(self):
+        with self._dev_lock:
+            ips = [rec.get("ip") or "" for rec in self.devices.values()]
+        self.link.set_probe_ips(ips)
+
+    def _save_devices(self):
+        self.cfg["devices"] = self._device_snapshots()
+        self.cfg["active_id"] = self.active_id
+        save_config(self.cfg)
+        self._sync_probe_ips()
+
+    def _refresh_device_list(self):
+        now = time.time()
+        with self._dev_lock:
+            rows = []
+            for rec in self.devices.values():
+                online = (now - float(rec.get("last_seen") or 0)) <= DEVICE_ONLINE_SEC
+                if rec["id"] == self.active_id and online:
+                    state = "已连接"
+                elif online:
+                    state = "在线"
+                else:
+                    state = "离线"
+                rows.append((rec["id"], rec.get("name") or "", rec.get("ip") or "", rec.get("note") or "", state))
+        rows.sort(key=lambda row: (row[4] == "离线", row[1]))
+        sig = tuple(rows)
+        if sig == self._dev_sig:
+            return
+        self._dev_sig = sig
+        selected = self.tree_dev.selection()
+        self.tree_dev.delete(*self.tree_dev.get_children())
+        for dev_id, name, ip, note, state in rows:
+            self.tree_dev.insert("", "end", iid=dev_id, values=(name, ip, note, state))
+        if selected and self.tree_dev.exists(selected[0]):
+            self.tree_dev.selection_set(selected[0])
+
+    def on_robot_seen(self, msg, source_ip):
+        info = robot_from_packet(msg, source_ip)
+        if not info:
+            return
+        now = time.time()
+        log_line = None
+        ip_changed = None
+        should_save = False
+        with self._dev_lock:
+            dev_id = info["id"]
+            manual_id = "manual:" + info["ip"]
+            carried_note = ""
+            if manual_id in self.devices and manual_id != dev_id:
+                carried_note = self.devices[manual_id].get("note") or ""
+                if self.active_id == manual_id:
+                    self.active_id = dev_id
+                del self.devices[manual_id]
+                should_save = True
+            rec = self.devices.get(dev_id)
+            was_online = bool(rec) and (now - float(rec.get("last_seen") or 0)) <= DEVICE_ONLINE_SEC
+            if rec is None:
+                rec = {"id": dev_id, "note": carried_note, "name": info["name"], "ip": info["ip"], "ver": info["ver"], "last_seen": 0.0}
+                self.devices[dev_id] = rec
+                should_save = True
+            if carried_note and not rec.get("note"):
+                rec["note"] = carried_note
+                should_save = True
+            if rec.get("ip") != info["ip"]:
+                ip_changed = info["ip"]
+                should_save = True
+            rec["name"] = info["name"]
+            rec["ip"] = info["ip"]
+            if info["ver"]:
+                rec["ver"] = info["ver"]
+            rec["last_seen"] = now
+            if not was_online:
+                log_line = f"[发现] {info['name']}  {info['ip']}"
+        if ip_changed and self.active_id == info["id"]:
+            self.link.set_peer(ip_changed)
+            self.ai.set_device_ip(ip_changed)
+        if log_line:
+            self.log(log_line)
+        if should_save:
+            self.root.after(0, self._save_devices)
+        self.root.after(0, self._refresh_device_list)
+
+    def _selected_device_id(self):
+        sel = self.tree_dev.selection()
+        return sel[0] if sel else ""
+
+    def _connect_selected(self):
+        dev_id = self._selected_device_id()
+        with self._dev_lock:
+            rec = dict(self.devices.get(dev_id) or {})
+        if not rec:
+            messagebox.showinfo("提示", "先在列表里选一台机器人")
+            return
+        if not rec.get("ip"):
+            messagebox.showwarning("提示", "这台机器人还没有 IP")
+            return
+        self.active_id = dev_id
+        self.link.set_peer(rec["ip"])
+        self.ai.set_device_ip(rec["ip"])
+        self._save_devices()
+        self._dev_sig = None
+        self._refresh_device_list()
+        self.log(f"[连接] 已选择 {rec.get('name')} ({rec['ip']})")
+
+    def _disconnect_robot(self):
+        self.active_id = ""
+        self.link.set_peer("")
+        self.ai.set_device_ip("")
+        self._save_devices()
+        self._dev_sig = None
+        self._refresh_device_list()
+        self.log("[连接] 已断开当前机器人")
+
+    def _ask_fields(self, title, fields):
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.transient(self.root)
+        win.grab_set()
+        variables = {}
+        for key, label, initial in fields:
+            ttk.Label(win, text=label).pack(anchor="w", padx=12, pady=(8, 0))
+            var = tk.StringVar(value=initial)
+            ttk.Entry(win, textvariable=var, width=34).pack(padx=12, fill="x")
+            variables[key] = var
+        result = {}
+
+        def _ok():
+            result.update({key: var.get().strip() for key, var in variables.items()})
+            win.destroy()
+
+        row = ttk.Frame(win)
+        row.pack(pady=12)
+        ttk.Button(row, text="确定", command=_ok).pack(side="left", padx=6)
+        ttk.Button(row, text="取消", command=win.destroy).pack(side="left", padx=6)
+        win.wait_window()
+        return result or None
+
+    @staticmethod
+    def _valid_ip(ip):
+        parts = str(ip).split(".")
+        if len(parts) != 4:
+            return False
+        try:
+            return all(0 <= int(part) <= 255 and str(int(part)) == part for part in parts)
+        except ValueError:
+            return False
+
+    def _add_robot(self):
+        got = self._ask_fields("手动添加机器人", (("ip", "IP 地址", ""), ("note", "备注（可空）", "")))
+        if not got:
+            return
+        ip = got.get("ip", "")
+        if not self._valid_ip(ip):
+            messagebox.showwarning("提示", "IP 地址看起来不对")
+            return
+        dev_id = "manual:" + ip
+        with self._dev_lock:
+            for rec in self.devices.values():
+                if rec.get("ip") == ip:
+                    dev_id = rec["id"]
+                    if got.get("note"):
+                        rec["note"] = got["note"]
+                    break
+            else:
+                self.devices[dev_id] = {
+                    "id": dev_id,
+                    "name": "手动添加",
+                    "ip": ip,
+                    "note": got.get("note") or "",
+                    "ver": "",
+                    "last_seen": 0.0,
+                }
+        self._save_devices()
+        self._dev_sig = None
+        self._refresh_device_list()
+        self.log(f"[发现] 已手动添加 {ip}，正在向这个地址询问")
+
+    def _rename_robot(self):
+        dev_id = self._selected_device_id()
+        with self._dev_lock:
+            rec = self.devices.get(dev_id)
+            current = rec.get("note") if rec else None
+        if current is None:
+            messagebox.showinfo("提示", "先在列表里选一台机器人")
+            return
+        got = self._ask_fields("备注", (("note", "备注", current),))
+        if not got:
+            return
+        with self._dev_lock:
+            if dev_id in self.devices:
+                self.devices[dev_id]["note"] = got.get("note") or ""
+        self._save_devices()
+        self._dev_sig = None
+        self._refresh_device_list()
+
+    def _delete_robot(self):
+        dev_id = self._selected_device_id()
+        if not dev_id or dev_id not in self.devices:
+            messagebox.showinfo("提示", "先在列表里选一台机器人")
+            return
+        name = self.devices[dev_id].get("name") or dev_id
+        if not messagebox.askyesno("删除", f"从列表里去掉 {name}？机器人本身不会被清除。"):
+            return
+        with self._dev_lock:
+            self.devices.pop(dev_id, None)
+        if self.active_id == dev_id:
+            self.active_id = ""
+            self.link.set_peer("")
+            self.ai.set_device_ip("")
+        self._save_devices()
+        self._dev_sig = None
+        self._refresh_device_list()
+
     def _send_wifi_cfg(self):
         ssid = self.ssid_var.get().strip()
         pwd = self.pass_var.get()
@@ -1270,10 +1611,15 @@ class DeskBotApp:
             messagebox.showwarning("提示", "请先填写 Wi-Fi / Windows 移动热点名称")
             return
         self._persist_cfg()
-        if self.link.send_json({"cmd": "set_wifi", "ssid": ssid, "pass": pwd}):
-            self.log(f"[配网] 已向设备推送 Wi-Fi 配置: {ssid}（连上后将自动启用 AI 语音视觉通道）")
-        else:
-            messagebox.showwarning("未连接", "请先等 BLE 蓝牙或 USB 连上设备后再推送！")
+        fresh = bool(self.link.wifi_peer) and self.link.wifi_last_seen and (time.time() - self.link.wifi_last_seen < 15)
+        if fresh and self.link.send_json({"cmd": "set_wifi", "ssid": ssid, "pass": pwd}):
+            self.log(f"[配网] 已向选中的机器人推送 Wi-Fi：{ssid}")
+            return
+        if self.link.usb_connected and self.link.send_json({"cmd": "set_wifi", "ssid": ssid, "pass": pwd}):
+            self.log(f"[配网] 已通过 USB 推送 Wi-Fi：{ssid}")
+            return
+        self.log("[配网] 没有已连接的机器人，改为搜索附近的 DeskBot 蓝牙...")
+        self._run_async(lambda: self.link.provision_over_ble(ssid, pwd))
 
     def _refresh_monitors_ui(self):
         def _work():
@@ -1320,7 +1666,7 @@ class DeskBotApp:
 
     def on_device_msg(self, msg, source):
         evt = msg.get("event")
-        if not evt:
+        if not evt or evt == "announce":
             return
         away_s = msg.get("away_s", 0)
         faces = msg.get("faces", 0)
@@ -1431,6 +1777,7 @@ class DeskBotApp:
         })
 
     def _schedule_ticks(self):
+        self._refresh_device_list()
         while not self.log_q.empty():
             line = self.log_q.get_nowait()
             self.txt_log.config(state="normal")
