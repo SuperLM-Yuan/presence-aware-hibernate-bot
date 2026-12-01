@@ -60,6 +60,8 @@ public:
                                PresenceState state, int away_sec);
 
     void render_banner(const char *line1, const char *line2, uint16_t accent_color);
+    // phase 0 = 等用户配网，phase 1 = 正在连接用户填写的网络
+    void render_setup(const char *ap_name, const char *ble_name, int phase, const char *ssid);
 
 private:
     uint16_t *fb_ = nullptr;

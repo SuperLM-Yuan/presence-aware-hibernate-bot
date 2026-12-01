@@ -43,7 +43,11 @@ public:
     void on_wifi_got_ip(const char *ip);
 
     // Internal callbacks
-    void handle_rx_line(const char *line);
+    void handle_rx_line(const char *line, uint32_t reply_ip_be = 0);
+    const char *device_name() const { return device_name_; }
+    const char *setup_ble_name() const { return setup_ble_name_; }
+    const char *device_id() const { return device_id_; }
+    bool setup_ap_active() const { return setup_ap_; }
     void set_wifi_ip(const char *ip);
     void set_ble_connected(bool connected, uint16_t conn_handle);
     // st: 0=未配置SSID 1=连接中/重试中 2=已连上 3=扫描不到目标热点; reason: 最近一次断开原因码(esp_wifi 原因码)
@@ -79,6 +83,29 @@ private:
     TelemetryCallback on_telemetry_ = nullptr;
     CmdCalibBgCallback on_calib_bg_ = nullptr;
 
+    char device_id_[16] = "";
+    char device_name_[24] = "";
+    char setup_ble_name_[32] = "";
+    bool setup_ap_ = false;
+    bool ap_netif_ready_ = false;
+    bool portal_holding_sta_ = false;
+    bool quiet_disconnect_ = false;
+    int sta_fail_streak_ = 0;
+    int64_t setup_ap_stop_ms_ = 0;
+    int64_t setup_reopen_after_ms_ = 0;
+
+    volatile bool pending_wifi_flag_ = false;
+    char pending_ssid_[33] = "";
+    char pending_pass_[65] = "";
+
+    void load_identity_and_wifi();
+    void commit_pending_wifi();
+    void cache_nearby_ssids();
+    bool configure_setup_ap();
+    void reopen_setup_ap();
+    void stop_setup_ap();
+    void push_portal_status();
+    void send_announce_to(uint32_t ip_be);
     void start_usb_link();
     void start_wifi_link();
     void start_ble_link();

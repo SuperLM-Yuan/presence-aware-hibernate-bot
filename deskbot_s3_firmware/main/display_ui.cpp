@@ -276,6 +276,29 @@ void DisplayUI::render_banner(const char *line1, const char *line2, uint16_t acc
     flush();
 }
 
+void DisplayUI::render_setup(const char *ap_name, const char *ble_name, int phase, const char *ssid) {
+    if (!ready_) return;
+    (void)phase;
+    uint16_t accent = rgb565_be(56, 217, 255);
+    uint16_t white = rgb565_be(240, 248, 255);
+    clear(rgb565_be(12, 16, 26));
+    draw_rect(6, 6, LCD_WIDTH - 12, LCD_HEIGHT - 12, 2, accent);
+    draw_text_center(22, "SETUP", white, 2);
+    draw_text_center(58, "PHONE WIFI", accent, 1);
+    draw_text_center(76, ap_name ? ap_name : "", white, 1);
+    draw_text_center(100, "OPEN 192.168.4.1", accent, 1);
+    if (ssid && ssid[0]) {
+        char cut[23];
+        snprintf(cut, sizeof(cut), "%.21s", ssid);
+        draw_text_center(132, "OLD WIFI IS OFF", accent, 1);
+        draw_text_center(150, cut, white, 1);
+    } else if (ble_name && ble_name[0]) {
+        draw_text_center(132, "BLUETOOTH", accent, 1);
+        draw_text_center(150, ble_name, white, 1);
+    }
+    flush();
+}
+
 void DisplayUI::render_robot(PresenceState state,
                              int away_sec,
                              int off_sec,
@@ -427,34 +450,30 @@ void DisplayUI::render_pc_monitor(PresenceState state,
     draw_text(10, 7, "PC MONITOR", cyan, 2);
     draw_text(158, 7, conn_badge, green, 2);
 
-    // Big clock + date
-    draw_text_center(40, pc.time_str, white, 4);
-    draw_text_center(78, pc.date_str, gray, 2);
+    // 屏幕下沿会被外壳挡住一截，内容停在 y=200 以上，和机器人页的底栏同一高度。
+    draw_text_center(34, pc.time_str, white, 3);
+    draw_text_center(64, pc.date_str, gray, 2);
 
-    // CPU Bar
     char buf[40];
     snprintf(buf, sizeof(buf), "CPU %3d%%", pc.cpu);
-    draw_text(14, 108, buf, white, 2);
-    draw_rect(124, 108, 102, 14, 1, gray);
-    fill_rect(126, 110, (pc.cpu * 98) / 100, 10, pc.cpu > 80 ? amber : cyan);
+    draw_text(14, 90, buf, white, 2);
+    draw_rect(124, 90, 102, 14, 1, gray);
+    fill_rect(126, 92, (pc.cpu * 98) / 100, 10, pc.cpu > 80 ? amber : cyan);
 
-    // MEM Bar
     snprintf(buf, sizeof(buf), "MEM %3d%%", pc.mem);
-    draw_text(14, 134, buf, white, 2);
-    draw_rect(124, 134, 102, 14, 1, gray);
-    fill_rect(126, 136, (pc.mem * 98) / 100, 10, green);
+    draw_text(14, 114, buf, white, 2);
+    draw_rect(124, 114, 102, 14, 1, gray);
+    fill_rect(126, 116, (pc.mem * 98) / 100, 10, green);
 
-    // Net speed
     snprintf(buf, sizeof(buf), "DN:%dK  UP:%dK", pc.dn_kb, pc.up_kb);
-    draw_text(14, 162, buf, gray, 2);
+    draw_text(14, 140, buf, gray, 2);
 
-    // Presence + IP footer
-    fill_rect(0, 192, LCD_WIDTH, 48, panel);
+    fill_rect(0, 168, LCD_WIDTH, 40, panel);
     const char *st_s = (state == STATE_PRESENT) ? "FACE: HERE" :
                        (state == STATE_DIMMED)  ? "FACE: DIM"  : "FACE: OFF";
     snprintf(buf, sizeof(buf), "%s (%ds)", st_s, away_sec);
-    draw_text(12, 198, buf, (state == STATE_PRESENT) ? green : amber, 2);
-    draw_text(12, 220, (ip_str && ip_str[0]) ? ip_str : "BLE: DeskBot-S3", cyan, 1);
+    draw_text(12, 174, buf, (state == STATE_PRESENT) ? green : amber, 2);
+    draw_text(12, 194, (ip_str && ip_str[0]) ? ip_str : "NO IP", cyan, 1);
 
     flush();
 }
