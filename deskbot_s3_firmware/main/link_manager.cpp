@@ -791,10 +791,17 @@ void LinkManager::send_ble(const char *json_line) {
 
 void LinkManager::send_announce_to(uint32_t ip_be) {
     if (udp_sock_ < 0 || ip_be == 0) return;
-    char buf[256];
+    char safe_ssid[36];
+    int j = 0;
+    for (int i = 0; wifi_connected_ && wifi_ssid_[i] && j < 32; ++i) {
+        char c = wifi_ssid_[i];
+        if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') safe_ssid[j++] = c;
+    }
+    safe_ssid[j] = '\0';
+    char buf[300];
     snprintf(buf, sizeof(buf),
-             "{\"event\":\"announce\",\"id\":\"%s\",\"name\":\"%s\",\"ip\":\"%s\",\"ver\":\"%s\",\"udp\":19527,\"tcp\":19528}\n",
-             device_id_, device_name_, ip_str_, FW_VER);
+             "{\"event\":\"announce\",\"id\":\"%s\",\"name\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"ver\":\"%s\",\"udp\":19527,\"tcp\":19528}\n",
+             device_id_, device_name_, ip_str_, safe_ssid, FW_VER);
     struct sockaddr_in dst = {};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(UDP_PORT);
@@ -803,10 +810,17 @@ void LinkManager::send_announce_to(uint32_t ip_be) {
 }
 
 void LinkManager::send_event(const char *event_name, int faces, int away_sec, bool seated, int occ) {
+    char safe_ssid[36];
+    int j = 0;
+    for (int i = 0; wifi_connected_ && wifi_ssid_[i] && j < 32; ++i) {
+        char c = wifi_ssid_[i];
+        if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') safe_ssid[j++] = c;
+    }
+    safe_ssid[j] = '\0';
     char buf[640];
     snprintf(buf, sizeof(buf),
-             "{\"event\":\"%s\",\"faces\":%d,\"seated\":%d,\"occ\":%d,\"away_s\":%d,\"mode\":\"%s\",\"ip\":\"%s\",\"wst\":%d,\"wr\":%d,\"wd\":\"%s\",\"bg\":%d,\"mic\":%d,\"spk\":%d,\"rms\":%d,\"sp\":%d,\"id\":\"%s\",\"name\":\"%s\",\"ver\":\"%s\"}\n",
-             event_name, faces, seated ? 1 : 0, occ, away_sec, conn_badge(), ip_str_,
+             "{\"event\":\"%s\",\"faces\":%d,\"seated\":%d,\"occ\":%d,\"away_s\":%d,\"mode\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"wst\":%d,\"wr\":%d,\"wd\":\"%s\",\"bg\":%d,\"mic\":%d,\"spk\":%d,\"rms\":%d,\"sp\":%d,\"id\":\"%s\",\"name\":\"%s\",\"ver\":\"%s\"}\n",
+             event_name, faces, seated ? 1 : 0, occ, away_sec, conn_badge(), ip_str_, safe_ssid,
              wifi_state_, wifi_reason_, wifi_diag_, bg_ready_ ? 1 : 0,
              v_mic_ok_, v_spk_ok_, v_rms_, v_speech_, device_id_, device_name_, FW_VER);
     if (usb_mode_) {

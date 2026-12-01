@@ -572,14 +572,25 @@ class AiVoiceGateway:
             buf.extend(chunk)
         return bytes(buf)
 
+    def notify_wifi_lost(self, ip: str):
+        """UDP 心跳超时(>5s)时立即关闭可能半开的 TCP 套接字，几秒内快速反馈断线。"""
+        with self._conns_lock:
+            c = self._conns.get(ip)
+        if c and c.connected:
+            self.log(f"[AI语音][{c.name}] Wi-Fi 心跳超时，语音通道已断开")
+            c.close()
+            self._refresh_status()
+
     def _ping_loop(self):
         while self.running:
-            time.sleep(8.0)
+            time.sleep(4.0)
             with self._conns_lock:
                 conns = list(self._conns.values())
             for c in conns:
                 if c.connected and not c.stop_flag:
-                    c.send_packet(PKT_PING, b"")
+                    if not c.send_packet(PKT_PING, b""):
+                        c.close()
+                        self._refresh_status()
 
     def _conn_tcp_loop(self, c: _RobotVoiceConn):
         while self.running and not c.stop_flag:

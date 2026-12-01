@@ -384,7 +384,7 @@ ESP32_USB_VID = 0x303A
 BLE_NAME_PREFIX = "DeskBot-S3"
 BLE_NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 BLE_NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
-DEVICE_ONLINE_SEC = 8.0
+DEVICE_ONLINE_SEC = 5.0
 
 
 def robot_from_packet(msg, source_ip):
@@ -402,6 +402,7 @@ def robot_from_packet(msg, source_ip):
         "id": dev_id,
         "name": str(msg.get("name") or dev_id),
         "ip": ip,
+        "ssid": str(msg.get("ssid") or "").strip(),
         "ver": str(msg.get("ver") or ""),
     }
 
@@ -973,6 +974,7 @@ class DeskBotApp:
                     "id": str(item.get("id")),
                     "name": str(item.get("name") or item.get("id")),
                     "ip": str(item.get("ip") or ""),
+                    "ssid": str(item.get("ssid") or ""),
                     "note": str(item.get("note") or ""),
                     "ver": str(item.get("ver") or ""),
                     "ble_address": str(item.get("ble_address") or ""),
@@ -1105,12 +1107,13 @@ class DeskBotApp:
             foreground="#4b5563",
         ).pack(anchor="w", pady=(0, 6))
 
-        cols = ("name", "addr", "note", "state")
+        cols = ("name", "ssid", "addr", "note", "state")
         self.tree_dev = ttk.Treeview(frm_dev, columns=cols, show="headings", height=5)
         for col, title, width in (
-            ("name", "机器人名称", 170),
-            ("addr", "Wi-Fi IP / 蓝牙", 170),
-            ("note", "备注", 140),
+            ("name", "机器人名称", 145),
+            ("ssid", "所在 Wi-Fi", 125),
+            ("addr", "IP / 蓝牙", 155),
+            ("note", "备注", 105),
             ("state", "连接状态", 145),
         ):
             self.tree_dev.heading(col, text=title)
@@ -1642,6 +1645,7 @@ class DeskBotApp:
                     "id": rec["id"],
                     "name": rec.get("name") or rec["id"],
                     "ip": rec.get("ip") or "",
+                    "ssid": rec.get("ssid") or "",
                     "note": rec.get("note") or "",
                     "ver": rec.get("ver") or "",
                     "ble_address": rec.get("ble_address") or "",
@@ -1736,19 +1740,24 @@ class DeskBotApp:
     def _refresh_device_list(self):
         now = time.time()
         ble_conns = self.link.connected_ble_ids()
+        lost_ips = []
         with self._dev_lock:
             rows = []
             for rec in self.devices.values():
                 did = rec["id"]
-                wifi_fresh = bool(rec.get("ip")) and (now - float(rec.get("wifi_last_seen") or 0)) <= DEVICE_ONLINE_SEC
+                w_last = float(rec.get("wifi_last_seen") or 0)
+                wifi_fresh = bool(rec.get("ip")) and w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
                 ble_fresh = bool(rec.get("ble_address")) and (now - float(rec.get("ble_last_seen") or 0)) <= 16.0
                 is_wifi_conn = did in self.wifi_connected_ids and bool(rec.get("ip"))
                 is_ble_conn = did in ble_conns
 
+                if is_wifi_conn and not wifi_fresh and w_last > 0:
+                    lost_ips.append(rec["ip"])
+
                 if is_ble_conn and is_wifi_conn:
-                    state = "已连接蓝牙+Wi-Fi" if wifi_fresh else "已连接蓝牙 (Wi-Fi重连中)"
+                    state = "已连接蓝牙+Wi-Fi" if wifi_fresh else "已连接蓝牙 (Wi-Fi已断开)"
                 elif is_wifi_conn:
-                    state = "已连接Wi-Fi" if wifi_fresh else "Wi-Fi重连中..."
+                    state = "已连接Wi-Fi" if wifi_fresh else "Wi-Fi已断开(等待重连)"
                 elif is_ble_conn:
                     state = "已连接蓝牙"
                 elif wifi_fresh and ble_fresh:
@@ -1760,6 +1769,7 @@ class DeskBotApp:
                 else:
                     state = "离线"
 
+                ssid_txt = (rec.get("ssid") or "-") if wifi_fresh else (f"{rec.get('ssid')}(断)" if rec.get("ssid") else "-")
                 ip_s = rec.get("ip") or ""
                 ble_s = rec.get("ble_address") or ""
                 if ip_s and ble_s:
@@ -1772,20 +1782,23 @@ class DeskBotApp:
                     addr_txt = "-"
 
                 prio = 0 if (is_wifi_conn or is_ble_conn) else (1 if (wifi_fresh or ble_fresh) else 2)
-                rows.append((prio, did, rec.get("name") or "", addr_txt, rec.get("note") or "", state))
+                rows.append((prio, did, rec.get("name") or "", ssid_txt, addr_txt, rec.get("note") or "", state))
+
+        for lip in lost_ips:
+            self.ai.notify_wifi_lost(lip)
 
         rows.sort(key=lambda r: (r[0], r[2]))
-        sig = tuple((r[1], r[2], r[3], r[4], r[5]) for r in rows)
-        if sig == self._dev_sig:
-            return
-        self._dev_sig = sig
-        selected = self.tree_dev.selection()
-        self.tree_dev.delete(*self.tree_dev.get_children())
-        for _prio, dev_id, name, addr_txt, note, state in rows:
-            self.tree_dev.insert("", "end", iid=dev_id, values=(name, addr_txt, note, state))
-        if selected and self.tree_dev.exists(selected[0]):
-            self.tree_dev.selection_set(selected[0])
-        self._update_wifi_target_label()
+        sig = tuple((r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows)
+        if sig != self._dev_sig:
+            self._dev_sig = sig
+            selected = self.tree_dev.selection()
+            self.tree_dev.delete(*self.tree_dev.get_children())
+            for _prio, dev_id, name, ssid_txt, addr_txt, note, state in rows:
+                self.tree_dev.insert("", "end", iid=dev_id, values=(name, ssid_txt, addr_txt, note, state))
+            if selected and self.tree_dev.exists(selected[0]):
+                self.tree_dev.selection_set(selected[0])
+            self._update_wifi_target_label()
+        # 每次刷新都同步顶部状态栏（内部已去重，0 闪烁），确保 5 秒断网立刻变橙色！
         self._update_top_conn_status()
 
     def _update_top_conn_status(self):
@@ -1801,26 +1814,30 @@ class DeskBotApp:
                 if not rec:
                     continue
                 name = rec.get("name") or did
-                w_ok = did in self.wifi_connected_ids and bool(rec.get("ip")) and (now - float(rec.get("wifi_last_seen") or 0)) <= 15.0
+                w_last = float(rec.get("wifi_last_seen") or 0)
+                w_ok = did in self.wifi_connected_ids and bool(rec.get("ip")) and w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
                 b_ok = did in ble_conns
+                ssid_s = rec.get("ssid") or ""
+                wf_tag = f"Wi-Fi:{ssid_s} · {rec['ip']}" if ssid_s else f"Wi-Fi {rec['ip']}"
                 if w_ok and b_ok:
-                    parts.append(f"{name}[蓝牙+Wi-Fi]")
+                    parts.append(f"{name}[蓝牙+{wf_tag}]")
                 elif w_ok:
-                    parts.append(f"{name}[Wi-Fi {rec['ip']}]")
+                    parts.append(f"{name}[{wf_tag}]")
                 elif b_ok:
                     parts.append(f"{name}[蓝牙]")
             waiting_wifi = [
                 self.devices[did].get("name") or did
                 for did in self.wifi_connected_ids
                 if did in self.devices and did not in ble_conns
-                and (now - float(self.devices[did].get("wifi_last_seen") or 0)) > 15.0
+                and (not float(self.devices[did].get("wifi_last_seen") or 0)
+                     or (now - float(self.devices[did].get("wifi_last_seen") or 0)) > DEVICE_ONLINE_SEC)
             ]
 
         if parts:
             text = "已连接: " + "  |  ".join(parts)
             color, conn = "green", True
         elif waiting_wifi:
-            text = f"等待上线: {', '.join(waiting_wifi)}（请确认机器人与电脑在同一 Wi-Fi）"
+            text = f"Wi-Fi 已断开: {', '.join(waiting_wifi)}（设备关机/热点关闭，等待重新上线...）"
             color, conn = "#d97706", False
         else:
             text = "尚未连接机器人 — 打开机器人电源后，会自动出现在下方列表（支持蓝牙/Wi-Fi）"
@@ -1831,6 +1848,8 @@ class DeskBotApp:
             return
         self._last_link_key = (text, color)
         self.root.after(0, lambda: self.lbl_conn.config(text=text, foreground=color))
+        if not conn and waiting_wifi:
+            self.root.after(0, lambda: self.lbl_face.config(text="感知状态：Wi-Fi 连接已断开，等待机器人重新连入同一网络..."))
         self._update_tray_visual((56, 217, 255) if conn else (130, 145, 165), f"{APP_NAME} - {text}")
 
     def on_ble_state_changed(self, dev_id, connected):
@@ -1926,6 +1945,7 @@ class DeskBotApp:
                     "note": carried_note,
                     "name": info["name"],
                     "ip": info["ip"],
+                    "ssid": info.get("ssid") or "",
                     "ver": info["ver"],
                     "ble_address": carried_ble,
                     "wifi_last_seen": 0.0,
@@ -1941,6 +1961,9 @@ class DeskBotApp:
                 rec["ble_last_seen"] = max(float(rec.get("ble_last_seen") or 0.0), carried_ble_t)
             if rec.get("ip") != info["ip"]:
                 ip_changed = info["ip"]
+                should_save = True
+            if info.get("ssid") and rec.get("ssid") != info["ssid"]:
+                rec["ssid"] = info["ssid"]
                 should_save = True
             rec["name"] = info["name"]
             rec["ip"] = info["ip"]
@@ -2290,12 +2313,15 @@ class DeskBotApp:
         seated = msg.get("seated", 0)
         occ = msg.get("occ", 0)
         ip = msg.get("ip", "")
+        ssid = str(msg.get("ssid") or "").strip()
         extra = f" | IP: {ip}" if ip else ""
 
         wst = msg.get("wst")
         wr = msg.get("wr", 0)
         if wst is not None:
             wtxt = self._wifi_state_text(int(wst), int(wr))
+            if int(wst) == 2 and ssid:
+                wtxt = f"已连上({ssid})"
             extra += f" | Wi-Fi: {wtxt}"
             cache_k = (dev_id, wtxt)
             if cache_k != getattr(self, "_last_wifi_txt", None):
@@ -2461,11 +2487,25 @@ class DeskBotApp:
 
 
 def main():
+    # 单实例互斥锁：防止误点两次 bat 开了两个托盘进程互抢 TCP 19528 语音端口
+    mutex = kernel32.CreateMutexW(None, False, "DeskBotS3_PC_SingleInstance_Mutex")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        try:
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showinfo(APP_NAME, "DeskBot-S3 控制助手已经在运行了！\n\n请在桌面右下角系统托盘双击机器人图标打开主窗口。")
+            r.destroy()
+        except Exception:
+            pass
+        return
+
     start_hidden = ("--minimized" in sys.argv)
     root = tk.Tk()
     app = DeskBotApp(root, start_hidden=start_hidden)
     app.start_telemetry_timer()
     root.mainloop()
+    if mutex:
+        kernel32.CloseHandle(mutex)
 
 
 if __name__ == "__main__":
