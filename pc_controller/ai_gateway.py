@@ -1241,8 +1241,9 @@ class AiVoiceGateway:
                 samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
 
         pcm = samples.tobytes()
-        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=3.5)
-        chunk_size = 3200  # 100ms @ 16kHz 16-bit mono
+        audio_dur = len(pcm) / 32000.0
+        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=4.0)
+        chunk_size = 4096  # 128ms @ 16kHz 16-bit mono，全速灌入板端 384KB(12秒) PSRAM 播放缓冲，彻底杜绝 Wi-Fi 抖动跳音/电音！
         sent_bytes = 0
         broken = False
         t_start = time.time()
@@ -1251,23 +1252,28 @@ class AiVoiceGateway:
                 broken = True
                 break
             block = pcm[offset:offset + chunk_size]
-            # 给播报帧放宽发送超时到 4.0s，避免手机热点偶发 1.5s 抖动误触发“下发中断”卡掉后半句
-            if not c.send_packet(PKT_SPK_PCM, block, send_timeout=4.0):
+            if not c.send_packet(PKT_SPK_PCM, block, send_timeout=6.0):
                 broken = True
                 break
             sent_bytes += len(block)
-            # 维持 450ms 超前预缓冲（原 150ms 在热点抖动时极易欠载出电音/卡顿）
+            # 板端有 12 秒 PSRAM 抗抖动缓冲：10 秒以内的常规回复 0 限速瞬间传完，仅超长播报(>8s)轻度节流防满环
             ahead = sent_bytes / 32000.0 - (time.time() - t_start)
-            if ahead > 0.45:
-                time.sleep(ahead - 0.45)
-        self.log(f"[TTS][{c.name}] 已下发 {sent_bytes / 32000:.1f}s 语音到扬声器")
+            if ahead > 8.0:
+                time.sleep(ahead - 8.0)
+        tx_dt = time.time() - t_start
+        self.log(f"[TTS][{c.name}] 已无损灌入 {sent_bytes / 32000:.1f}s 语音到板端 PSRAM 缓冲 (耗时 {tx_dt:.2f}s)")
         if broken:
             self.log(f"[TTS][{c.name}] 下发中断，主动断开重连以复位播放状态")
             c.close()
             return
         c.send_packet(PKT_SPK_END, b"", send_timeout=4.0)
         c.send_packet(PKT_AI_STATE, bytes([post_state]), send_timeout=3.0)
-        # 录入模式播报完“很好，请说下一句”后，板端硬件 180ms 静音收尾，立即开放下一句并点亮绿色“可以说话了”提示！
+        # 等待板端从 PSRAM 播完实际时长再释放 TTS 队列（防止下一条播报重叠，并在声纹向导播完瞬间精准点亮绿灯）
+        rem_play = audio_dur + 0.30 - (time.time() - t_start)
+        if rem_play > 0:
+            end_wait = time.time() + rem_play
+            while time.time() < end_wait and c.connected and not c.stop_flag:
+                time.sleep(min(0.1, end_wait - time.time()))
         if self.voiceprint.is_enrolling():
             self.voiceprint.bump_enroll_gate(0.15)
             self.voiceprint.notify_stage("ready", "")

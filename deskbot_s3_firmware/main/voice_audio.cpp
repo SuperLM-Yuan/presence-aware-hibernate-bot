@@ -29,6 +29,7 @@ static constexpr uint8_t PKT_PONG     = 0x09;
 
 static SemaphoreHandle_t g_tx_mutex = nullptr;
 static portMUX_TYPE g_ring_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE g_spk_mux  = portMUX_INITIALIZER_UNLOCKED;
 
 // 2.56 秒 PSRAM 麦克风异步发送环形缓冲（彻底解耦 I2S 采集与 Wi-Fi TCP 发送，0 丢帧、0 边界爆音！）
 struct MicRingSlot {
@@ -42,6 +43,69 @@ static volatile int g_ring_head = 0;
 static volatile int g_ring_tail = 0;
 static uint8_t *g_tx_merge_buf = nullptr;
 static constexpr size_t TX_MERGE_MAX = 4096;
+
+// 12 秒 (384 KB) PSRAM 喇叭播放抗抖动环形缓冲（彻底解耦 Wi-Fi 接收与 I2S TX 播放，从物理上消灭跳音与电音！）
+static constexpr size_t SPK_RING_CAP = 384 * 1024;
+static uint8_t *g_spk_ring = nullptr;
+static volatile size_t g_spk_head = 0;
+static volatile size_t g_spk_tail = 0;
+static volatile bool g_spk_eos = false;
+static volatile AiVisualState g_spk_post_state = AI_ST_IDLE;
+
+static size_t spk_ring_avail() {
+    portENTER_CRITICAL(&g_spk_mux);
+    size_t h = g_spk_head, t = g_spk_tail;
+    portEXIT_CRITICAL(&g_spk_mux);
+    return (h >= t) ? (h - t) : (SPK_RING_CAP - t + h);
+}
+
+static size_t spk_ring_free() {
+    return (SPK_RING_CAP - 1) - spk_ring_avail();
+}
+
+static void spk_ring_clear() {
+    portENTER_CRITICAL(&g_spk_mux);
+    g_spk_tail = g_spk_head;
+    g_spk_eos = false;
+    portEXIT_CRITICAL(&g_spk_mux);
+}
+
+static void spk_ring_write(const uint8_t *src, size_t len) {
+    if (!g_spk_ring || len == 0) return;
+    portENTER_CRITICAL(&g_spk_mux);
+    size_t h = g_spk_head;
+    portEXIT_CRITICAL(&g_spk_mux);
+
+    size_t first = SPK_RING_CAP - h;
+    if (first > len) first = len;
+    memcpy(g_spk_ring + h, src, first);
+    if (len > first) memcpy(g_spk_ring, src + first, len - first);
+
+    portENTER_CRITICAL(&g_spk_mux);
+    g_spk_head = (h + len) % SPK_RING_CAP;
+    portEXIT_CRITICAL(&g_spk_mux);
+}
+
+static size_t spk_ring_read(uint8_t *dst, size_t max_len) {
+    if (!g_spk_ring || max_len == 0) return 0;
+    size_t avail = spk_ring_avail();
+    if (avail == 0) return 0;
+    size_t n = (avail < max_len) ? avail : max_len;
+
+    portENTER_CRITICAL(&g_spk_mux);
+    size_t t = g_spk_tail;
+    portEXIT_CRITICAL(&g_spk_mux);
+
+    size_t first = SPK_RING_CAP - t;
+    if (first > n) first = n;
+    memcpy(dst, g_spk_ring + t, first);
+    if (n > first) memcpy(dst + first, g_spk_ring, n - first);
+
+    portENTER_CRITICAL(&g_spk_mux);
+    g_spk_tail = (t + n) % SPK_RING_CAP;
+    portEXIT_CRITICAL(&g_spk_mux);
+    return n;
+}
 
 static void mic_ring_clear() {
     portENTER_CRITICAL(&g_ring_mux);
@@ -79,6 +143,10 @@ static void voice_mic_task(void *arg) {
 
 static void voice_tx_task(void *arg) {
     ((VoiceAudio *)arg)->tx_loop();
+}
+
+static void voice_spk_task(void *arg) {
+    ((VoiceAudio *)arg)->spk_loop();
 }
 
 static bool spawn_psram_task(TaskFunction_t fn, const char *name, uint32_t stack_bytes,
@@ -160,14 +228,17 @@ bool VoiceAudio::init(SnapJpegCallback on_snap) {
 
     g_mic_ring = (MicRingSlot *)heap_caps_malloc(MIC_RING_CAP * sizeof(MicRingSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     g_tx_merge_buf = (uint8_t *)heap_caps_malloc(TX_MERGE_MAX + 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    g_spk_ring = (uint8_t *)heap_caps_malloc(SPK_RING_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     bool srv_ok = spawn_psram_task(voice_server_task, "voice_srv", 6144, this, 4, 0);
     bool tx_ok  = spawn_psram_task(voice_tx_task,     "voice_tx",  4096, this, 4, 0);
+    bool spk_ok = spawn_psram_task(voice_spk_task,    "voice_spk", 4096, this, 5, 0);
     bool mic_ok = spawn_psram_task(voice_mic_task,    "voice_mic", 6144, this, 5, 1);
     if (!srv_ok) ESP_LOGE(TAG, "voice_srv task create FAILED");
     if (!tx_ok)  ESP_LOGE(TAG, "voice_tx task create FAILED");
+    if (!spk_ok) ESP_LOGE(TAG, "voice_spk task create FAILED");
     if (!mic_ok) ESP_LOGE(TAG, "voice_mic task create FAILED");
-    return (tx_chan_ != nullptr && rx_chan_ != nullptr && srv_ok && tx_ok && mic_ok);
+    return (tx_chan_ != nullptr && rx_chan_ != nullptr && srv_ok && tx_ok && spk_ok && mic_ok);
 }
 
 void VoiceAudio::set_enabled(bool en) {
@@ -274,6 +345,70 @@ void VoiceAudio::tx_loop() {
     }
 }
 
+void VoiceAudio::spk_loop() {
+    // 独立高优先级播放任务：先在 384KB PSRAM 攒够 250ms 缓冲（或整句到齐）再以纯硬件 I2S 时钟连续播放，彻底告别跳音/电音！
+    constexpr size_t CHUNK = 1280;          // 40ms @ 16kHz 16-bit mono
+    constexpr size_t PREBUF_BYTES = 8000;   // 250ms 启动预缓冲
+    uint8_t *play_buf = (uint8_t *)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!play_buf) play_buf = (uint8_t *)malloc(2048);
+
+    bool playing = false;
+    int64_t empty_since_ms = 0;
+
+    while (true) {
+        if (!tx_chan_ || !g_spk_ring || !play_buf) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        size_t avail = spk_ring_avail();
+        if (!playing) {
+            if (avail >= PREBUF_BYTES || (g_spk_eos && avail > 0)) {
+                playing = true;
+                speaking_ = true;
+                ai_state_ = AI_ST_SPEAKING;
+                empty_since_ms = 0;
+            } else if (g_spk_eos && avail == 0) {
+                // 空播报包直接复位
+                g_spk_eos = false;
+                speaking_ = false;
+                ai_state_ = g_spk_post_state;
+                g_spk_post_state = AI_ST_IDLE;
+                vTaskDelay(pdMS_TO_TICKS(15));
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            continue;
+        }
+
+        if (avail > 0) {
+            empty_since_ms = 0;
+            size_t n = spk_ring_read(play_buf, CHUNK);
+            if (n > 0) {
+                size_t written = 0;
+                i2s_channel_write((i2s_chan_handle_t)tx_chan_, play_buf, n, &written, pdMS_TO_TICKS(400));
+            }
+        } else {
+            // 环形缓冲已全部播完
+            int64_t now = esp_timer_get_time() / 1000;
+            if (g_spk_eos || client_fd_ < 0 || (empty_since_ms > 0 && (now - empty_since_ms) > 2500)) {
+                memset(play_buf, 0, 2048);
+                size_t written = 0;
+                i2s_channel_write((i2s_chan_handle_t)tx_chan_, play_buf, 2048, &written, pdMS_TO_TICKS(250));
+                vTaskDelay(pdMS_TO_TICKS(180));
+                playing = false;
+                g_spk_eos = false;
+                speaking_ = false;
+                ai_state_ = g_spk_post_state;
+                g_spk_post_state = AI_ST_IDLE;
+                empty_since_ms = 0;
+            } else {
+                if (empty_since_ms == 0) empty_since_ms = now;
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+    }
+}
+
 bool VoiceAudio::recv_exact(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -331,15 +466,19 @@ void VoiceAudio::server_loop() {
         while (true) {
             int64_t now = esp_timer_get_time() / 1000;
 
-            // 播放看门狗：25 秒没收到 PKT_SPK_END 兜底复位（同时写入静音清空 I2S DMA，防杂音串入麦克风）
+            // 播放看门狗：25 秒没收到 PKT_SPK_END 兜底复位
             if (speaking_ && spk_last_ms > 0 && (now - spk_last_ms) > 25000) {
-                if (tx_chan_ && rx_buf) {
+                if (g_spk_ring) {
+                    spk_ring_clear();
+                    g_spk_eos = true;
+                } else if (tx_chan_ && rx_buf) {
                     memset(rx_buf, 0, 2048);
                     size_t written = 0;
                     i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
                 }
                 speaking_ = false;
                 ai_state_ = AI_ST_IDLE;
+                spk_last_ms = 0;
                 ESP_LOGW(TAG, "SPK watchdog: force reset");
             }
 
@@ -373,32 +512,46 @@ void VoiceAudio::server_loop() {
             if (type == PKT_SPK_PCM && len > 0) {
                 speaking_ = true;
                 ai_state_ = AI_ST_SPEAKING;
+                g_spk_eos = false;
                 spk_last_ms = last_rx_ms;
                 size_t rem = len;
                 while (rem > 0) {
                     size_t chunk = rem > 4096 ? 4096 : rem;
                     if (!recv_exact(cfd, rx_buf, chunk)) { rem = 1; break; }
-                    if (tx_chan_) {
-                        size_t written = 0;
-                        esp_err_t werr = i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, chunk,
-                                                           &written, pdMS_TO_TICKS(300));
-                        if (werr != ESP_OK) {
-                            ESP_LOGW(TAG, "i2s write timeout/drop %u bytes", (unsigned)chunk);
+                    if (g_spk_ring) {
+                        // 高速写入 384KB PSRAM 播放缓冲，绝不被 I2S 阻塞，让 TCP 瞬间吸干整句音频！
+                        int wait_ms = 0;
+                        while (spk_ring_free() < chunk && wait_ms < 5000) {
+                            vTaskDelay(pdMS_TO_TICKS(10));
+                            wait_ms += 10;
                         }
+                        if (spk_ring_free() >= chunk) {
+                            spk_ring_write(rx_buf, chunk);
+                        }
+                    } else if (tx_chan_) {
+                        size_t written = 0;
+                        i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, chunk,
+                                          &written, pdMS_TO_TICKS(300));
                     }
                     rem -= chunk;
                 }
                 if (rem != 0) break;
             } else if (type == PKT_SPK_END) {
-                if (tx_chan_) {
-                    memset(rx_buf, 0, 2048);
-                    size_t written = 0;
-                    i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
+                if (g_spk_ring) {
+                    // 通知 spk_loop 整句已送达，由 spk_loop 播完最后一个字节后自动静音并恢复空闲状态
+                    g_spk_eos = true;
+                    spk_last_ms = 0;
+                } else {
+                    if (tx_chan_) {
+                        memset(rx_buf, 0, 2048);
+                        size_t written = 0;
+                        i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(180));
+                    speaking_ = false;
+                    ai_state_ = AI_ST_IDLE;
+                    spk_last_ms = 0;
                 }
-                vTaskDelay(pdMS_TO_TICKS(180));
-                speaking_ = false;
-                ai_state_ = AI_ST_IDLE;
-                spk_last_ms = 0;
             } else if (type == PKT_SNAP_REQ) {
                 uint8_t *jpg = nullptr;
                 size_t jlen = on_snap_ ? on_snap_(&jpg) : 0;
@@ -416,10 +569,16 @@ void VoiceAudio::server_loop() {
                     }
                 }
                 if (st <= AI_ST_CURIOUS) {
-                    ai_state_ = (AiVisualState)st;
                     if (st == AI_ST_SPEAKING) {
                         speaking_ = true;
+                        ai_state_ = AI_ST_SPEAKING;
+                        g_spk_post_state = AI_ST_IDLE;
                         spk_last_ms = last_rx_ms;
+                    } else if (speaking_ || spk_ring_avail() > 0) {
+                        // 正在从 PSRAM 播报中：暂存播完后的目标表情状态（如 IDLE 或 CURIOUS），播完最后一拍自动切换
+                        g_spk_post_state = (AiVisualState)st;
+                    } else {
+                        ai_state_ = (AiVisualState)st;
                     }
                 }
             } else if (type == PKT_PING) {
@@ -447,14 +606,19 @@ void VoiceAudio::server_loop() {
         }
 
         client_fd_ = -1;
-        if (speaking_ && tx_chan_ && rx_buf) {
-            // 若在播报中途断线，必须向 I2S TX 写入静音清空 DMA 环，防止喇叭持续输出底噪触发麦克风死循环！
+        if (g_spk_ring) {
+            if (!g_spk_eos) {
+                // 播报中途断线：清空残留半句并交给 spk_loop 独占写静音，杜绝双线程抢 I2S
+                spk_ring_clear();
+                g_spk_eos = true;
+            }
+        } else if (speaking_ && tx_chan_ && rx_buf) {
             memset(rx_buf, 0, 2048);
             size_t written = 0;
             i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
+            speaking_ = false;
+            ai_state_ = AI_ST_IDLE;
         }
-        speaking_ = false;
-        ai_state_ = AI_ST_IDLE;
         close(cfd);
         ESP_LOGI(TAG, "PC AI gateway disconnected");
     }
