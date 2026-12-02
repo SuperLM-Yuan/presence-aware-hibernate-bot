@@ -26,6 +26,7 @@ managed_components/*/test/
 # ============================================================
 pc_controller/latest_snap.jpg
 pc_controller/debug_audio/
+pc_controller/snapshots/
 # 语音识别模型（体积太大，程序会在首次使用/切换时自动下载）
 pc_controller/models/
 
@@ -33,6 +34,7 @@ pc_controller/models/
 # 克隆后复制 config.example.json 改名为 config.json 再填自己的 Key。
 pc_controller/config.json
 pc_controller/config.json.bak
+pc_controller/voiceprints.json
 
 # ============================================================
 # 出厂固件备份（7MB，含整机原始镜像，不随开源仓库分发）
@@ -57,3 +59,4 @@ pc_controller/打包exe.bat
 # ============================================================
 _agent_artifacts/
 HANDOFF_2026-12-02_配网发现与语音.md
+docs/

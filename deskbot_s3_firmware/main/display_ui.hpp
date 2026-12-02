@@ -30,6 +30,9 @@ struct PcTelemetry {
 struct FaceBox {
     int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
     float score = 0.0f;
+    int kp[10] = {0};
+    bool has_kp = false;
+    int look_score = 0;
 };
 
 class DisplayUI {
@@ -45,7 +48,8 @@ public:
                       int face_cy_norm, // -100..100
                       const char *conn_badge,
                       const PcTelemetry &pc,
-                      int ai_state = 0); // 0=IDLE, 1=LISTEN, 2=THINK, 3=SPEAK
+                      int ai_state = 0,   // 0=IDLE, 1=LISTEN, 2=THINK, 3=SPEAK, 4=CURIOUS
+                      int look_score = 0); // 0..100 frontal gaze score
 
     void render_pc_monitor(PresenceState state,
                            int away_sec,

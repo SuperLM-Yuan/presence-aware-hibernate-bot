@@ -36,6 +36,11 @@ public:
     void set_voice_status(int mic_ok, int spk_ok, int rms, int in_speech) {
         v_mic_ok_ = mic_ok; v_spk_ok_ = spk_ok; v_rms_ = rms; v_speech_ = in_speech;
     }
+    void set_attention_status(int look_now, int look_peak, int face_area_pct) {
+        att_look_now_ = look_now;
+        att_look_peak_ = look_peak;
+        att_face_area_ = face_area_pct;
+    }
     void set_bg_ready(bool ready) { bg_ready_ = ready; }
     // 由 app_main 主循环周期调用，推进 Wi-Fi 扫描/连接（不依赖独立任务）
     void wifi_poll();
@@ -48,6 +53,8 @@ public:
     const char *setup_ble_name() const { return setup_ble_name_; }
     const char *device_id() const { return device_id_; }
     bool setup_ap_active() const { return setup_ap_; }
+    bool wifi_connected() const { return wifi_connected_; }
+    bool ble_connected() const { return ble_connected_; }
     void set_wifi_ip(const char *ip);
     void set_ble_connected(bool connected, uint16_t conn_handle);
     // st: 0=未配置SSID 1=连接中/重试中 2=已连上 3=扫描不到目标热点; reason: 最近一次断开原因码(esp_wifi 原因码)
@@ -64,6 +71,9 @@ private:
     volatile int v_spk_ok_ = 0;       // 喇叭 I2S 是否初始化成功
     volatile int v_rms_ = 0;          // 当前麦克风 RMS
     volatile int v_speech_ = 0;       // 是否正在讲话（VAD 已触发）
+    volatile int att_look_now_ = 0;   // 当前正对注视度 0..100
+    volatile int att_look_peak_ = 0;  // 过去 4s 最高注视度 0..100
+    volatile int att_face_area_ = 0;  // 主人脸占比 0..100
     int64_t wifi_try_start_ms_ = 0;   // 本次连接开始时间（超时检测）
     bool wifi_trying_ = false;
     int64_t wifi_next_try_ms_ = 0;    // 退避到下次尝试时间
