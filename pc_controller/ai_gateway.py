@@ -437,6 +437,7 @@ class _RobotVoiceConn:
         self.connected = False
         self.stop_flag = False
         self.tx_lock = threading.Lock()
+        self.snap_lock = threading.Lock()
         self.snap_event = threading.Event()
         self.snap_bytes = b""
         self.mic_bytes = 0
@@ -944,25 +945,44 @@ class AiVoiceGateway:
                 if not c.stop_flag and self.running:
                     time.sleep(2.5)
 
-    # ---------------- 抓拍 ----------------
+    # ---------------- 抓拍与实时画面拉流 ----------------
     def request_hd_snapshot(self, timeout=6.0, target_ip: str = "") -> bytes:
         c = self._get_conn(target_ip)
         if not c or not c.connected:
             return b""
-        c.snap_bytes = b""
-        c.snap_event.clear()
-        if not c.send_packet(PKT_SNAP_REQ, b""):
-            return b""
-        if c.snap_event.wait(timeout=timeout) and len(c.snap_bytes) > 100:
-            jpg = c.snap_bytes
-            try:
-                with open(self.last_jpg_path, "wb") as f:
-                    f.write(jpg)
-            except Exception:
-                pass
-            self.on_snapshot(jpg)
-            return jpg
+        with c.snap_lock:
+            c.snap_bytes = b""
+            c.snap_event.clear()
+            if not c.send_packet(PKT_SNAP_REQ, b""):
+                return b""
+            if c.snap_event.wait(timeout=timeout) and len(c.snap_bytes) > 100:
+                jpg = c.snap_bytes
+                try:
+                    with open(self.last_jpg_path, "wb") as f:
+                        f.write(jpg)
+                except Exception:
+                    pass
+                self.on_snapshot(jpg)
+                return jpg
         return b""
+
+    def request_live_frame(self, timeout=1.8, target_ip: str = "") -> bytes:
+        """供“摄像头实时画面”页低开销拉流使用：非阻塞抢锁，绝不干扰 AI 识图抓拍与语音通道。"""
+        c = self._get_conn(target_ip)
+        if not c or not c.connected:
+            return b""
+        if not c.snap_lock.acquire(blocking=False):
+            return b""
+        try:
+            c.snap_bytes = b""
+            c.snap_event.clear()
+            if not c.send_packet(PKT_SNAP_REQ, b"", send_timeout=1.5):
+                return b""
+            if c.snap_event.wait(timeout=timeout) and len(c.snap_bytes) > 100:
+                return bytes(c.snap_bytes)
+            return b""
+        finally:
+            c.snap_lock.release()
 
     # ---------------- 本地 faster-whisper ASR ----------------
     def _asr_local_dir(self, model_size: str):

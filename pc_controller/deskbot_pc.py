@@ -1169,6 +1169,17 @@ class DeskBotApp:
         self.gaze_boost_var = tk.BooleanVar(value=bool(self.cfg.get("gaze_boost", True)))
         self._last_live_gaze = (-1, -1)  # (look_now, look_peak)
         self._last_att_info = {}
+        # 摄像头实时画面流状态（后台线程只读纯 Python 字段，严禁跨线程碰 Tk Variable）
+        self._cam_streaming = False
+        self._cam_stream_gen = 0
+        self._cam_fps_val = 5.0
+        self._cam_mirror = True
+        self._cam_last_jpg = b""
+        self._cam_photo_ref = None
+        self._cam_ui_pending = False
+        self.cam_fps_var = tk.StringVar(value="流畅 (5 FPS)")
+        self.cam_mirror_var = tk.BooleanVar(value=True)
+        self.cam_auto_var = tk.BooleanVar(value=True)
         self.tts_voice_label_var = tk.StringVar(value=self._voice_id_to_label(self.cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")))
         self.asr_model_var = tk.StringVar(value=self.cfg.get("asr_model", "base"))
         self.manual_input_var = tk.StringVar(value="")
@@ -1326,14 +1337,22 @@ class DeskBotApp:
     def _build_ui(self):
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.nb = nb
 
         tab_ctrl = ttk.Frame(nb)
         tab_ai = ttk.Frame(nb)
+        tab_cam = ttk.Frame(nb)
+        self.tab_ctrl = tab_ctrl
+        self.tab_ai = tab_ai
+        self.tab_cam = tab_cam
         nb.add(tab_ctrl, text="  控屏与设备连接  ")
         nb.add(tab_ai, text="  AI 语音对话与 800x600 拍照识物  ")
+        nb.add(tab_cam, text="  摄像头实时画面  ")
 
         self._build_ctrl_tab(tab_ctrl)
         self._build_ai_tab(tab_ai)
+        self._build_cam_tab(tab_cam)
+        nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _build_ctrl_tab(self, parent):
         pad = {"padx": 8, "pady": 5}
@@ -1620,6 +1639,229 @@ class DeskBotApp:
         self.lbl_snap_info.pack(pady=(0, 4))
 
         ttk.Button(frm_cam, text="📷 仅抓拍 800x600 测试", command=self._test_snap_only).pack(fill="x", pady=2)
+
+    # ---------------- 摄像头实时画面标签页（无需改固件，复用 TCP 19528 低开销取景流） ----------------
+    def _build_cam_tab(self, parent):
+        pad = {"padx": 8, "pady": 5}
+
+        frm_top = ttk.LabelFrame(parent, text="实时画面控制（离开此页或最小化会自动暂停，零额外带宽占用）", padding=8)
+        frm_top.pack(fill="x", **pad)
+
+        r1 = ttk.Frame(frm_top)
+        r1.pack(fill="x")
+        self.btn_cam_toggle = ttk.Button(r1, text="▶ 开启实时预览", command=self._toggle_cam_stream, width=16)
+        self.btn_cam_toggle.pack(side="left", padx=(0, 8))
+
+        ttk.Label(r1, text="刷新率:").pack(side="left")
+        cmb_fps = ttk.Combobox(
+            r1,
+            textvariable=self.cam_fps_var,
+            values=["省流 (2 FPS)", "流畅 (5 FPS)", "高刷 (8 FPS)"],
+            state="readonly",
+            width=13,
+        )
+        cmb_fps.pack(side="left", padx=(4, 10))
+        cmb_fps.bind("<<ComboboxSelected>>", self._on_cam_fps_change)
+
+        ttk.Checkbutton(
+            r1, text="水平镜像(自拍视角)", variable=self.cam_mirror_var, command=self._on_cam_mirror_change
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            r1, text="切到此页自动开启", variable=self.cam_auto_var
+        ).pack(side="left", padx=(0, 10))
+        ttk.Button(r1, text="📷 抓拍保存", command=self._save_live_frame).pack(side="right")
+
+        self.lbl_cam_stats = ttk.Label(
+            frm_top,
+            text="状态：未开启 · 确保电脑与机器人连在同一 Wi-Fi 且语音视觉通道就绪后点击“开启实时预览”",
+            font=("微软雅黑", 9),
+            foreground="#475569",
+        )
+        self.lbl_cam_stats.pack(anchor="w", pady=(6, 0))
+
+        # 居中大画幅实时视频区（640x480 4:3 等比平滑放大）
+        frm_view = ttk.LabelFrame(parent, text="ESP32-S3 实时摄像头画面 (OV3660)", padding=6)
+        frm_view.pack(fill="both", expand=True, **pad)
+
+        self.cam_stage = tk.Frame(frm_view, bg="#0f172a")
+        self.cam_stage.pack(fill="both", expand=True)
+        self.lbl_cam_video = tk.Label(
+            self.cam_stage,
+            text="尚未开启摄像头实时画面\n\n点击上方“▶ 开启实时预览”即可查看板端镜头画面\n（可边看画面边调整摆放角度与距离，40~75cm 人脸识别最准）",
+            bg="#0f172a",
+            fg="#94a3b8",
+            font=("微软雅黑", 11),
+            justify="center",
+        )
+        self.lbl_cam_video.pack(fill="both", expand=True)
+
+        # 底部实时感知 HUD（方便对着画面调距离、亮度与注视度）
+        frm_hud = ttk.LabelFrame(parent, text="实时在座与注视感知 HUD（边看镜头边调角度）", padding=8)
+        frm_hud.pack(fill="x", **pad)
+        self.lbl_cam_hud = ttk.Label(
+            frm_hud,
+            text="等待板端感知数据…（最佳人脸距离约 40~75 cm，避免紧贴镜头虚焦）",
+            font=("微软雅黑", 9, "bold"),
+            foreground="#0f172a",
+        )
+        self.lbl_cam_hud.pack(anchor="w")
+
+    def _on_cam_fps_change(self, _evt=None):
+        txt = self.cam_fps_var.get()
+        if "8" in txt:
+            self._cam_fps_val = 8.0
+        elif "2" in txt:
+            self._cam_fps_val = 2.0
+        else:
+            self._cam_fps_val = 5.0
+
+    def _on_cam_mirror_change(self):
+        self._cam_mirror = bool(self.cam_mirror_var.get())
+
+    def _on_tab_changed(self, _evt=None):
+        try:
+            cur = self.nb.select()
+            on_cam = (cur == str(self.tab_cam))
+        except Exception:
+            return
+        if on_cam:
+            if self.cam_auto_var.get() and self.ai.connected and not self._cam_streaming:
+                self._start_cam_stream()
+        else:
+            if self._cam_streaming:
+                self._stop_cam_stream(silent=True)
+
+    def _toggle_cam_stream(self):
+        if self._cam_streaming:
+            self._stop_cam_stream()
+        else:
+            self._start_cam_stream()
+
+    def _start_cam_stream(self):
+        if not HAS_PIL:
+            messagebox.showwarning("缺少 Pillow", "请先安装 pillow：pip install pillow")
+            return
+        if not self.ai.connected:
+            self.lbl_cam_stats.config(
+                text="⚠ 尚未与机器人建立同网 TCP 19528 通道，请先让电脑和机器人连上同一 Wi-Fi！",
+                foreground="#dc2626",
+            )
+            return
+        self._on_cam_fps_change()
+        self._on_cam_mirror_change()
+        self._cam_streaming = True
+        self._cam_stream_gen += 1
+        gen = self._cam_stream_gen
+        self.btn_cam_toggle.config(text="⏹ 停止实时预览")
+        self.lbl_cam_stats.config(text="正在连接摄像头实时画面…", foreground="#0369a1")
+        threading.Thread(target=self._cam_stream_loop, args=(gen,), daemon=True, name="cam_live").start()
+
+    def _stop_cam_stream(self, silent: bool = False):
+        self._cam_streaming = False
+        self._cam_stream_gen += 1
+        if hasattr(self, "btn_cam_toggle"):
+            try:
+                self.btn_cam_toggle.config(text="▶ 开启实时预览")
+                if not silent:
+                    self.lbl_cam_stats.config(text="状态：已停止实时预览", foreground="#475569")
+                else:
+                    self.lbl_cam_stats.config(text="状态：已自动暂停（切回此页可继续）", foreground="#64748b")
+            except Exception:
+                pass
+
+    def _cam_stream_loop(self, gen: int):
+        fps_cnt = 0
+        fps_t0 = time.time()
+        fps_disp = 0.0
+        fail_streak = 0
+        flip_code = getattr(getattr(Image, "Transpose", Image), "FLIP_LEFT_RIGHT", 0)
+        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+
+        while self._cam_streaming and self._cam_stream_gen == gen:
+            target_fps = max(1.0, float(self._cam_fps_val))
+            interval = 1.0 / target_fps
+            t0 = time.time()
+
+            if not self.ai.connected:
+                self._post_ui(lambda: self.lbl_cam_stats.config(
+                    text="⚠ 语音视觉通道断开，等待机器人重新同网连上…", foreground="#d97706"
+                ) if self._cam_streaming and self._cam_stream_gen == gen else None)
+                time.sleep(0.5)
+                continue
+
+            jpg = self.ai.request_live_frame(timeout=1.6)
+            dt_ms = (time.time() - t0) * 1000.0
+            if not jpg:
+                fail_streak += 1
+                if fail_streak >= 4:
+                    self._post_ui(lambda: self.lbl_cam_stats.config(
+                        text="等待镜头响应中（若正在 AI 识图抓拍会自动避让）…", foreground="#d97706"
+                    ) if self._cam_streaming and self._cam_stream_gen == gen else None)
+                time.sleep(0.15)
+                continue
+
+            fail_streak = 0
+            self._cam_last_jpg = jpg
+            fps_cnt += 1
+            now = time.time()
+            if now - fps_t0 >= 1.0:
+                fps_disp = fps_cnt / max(0.001, now - fps_t0)
+                fps_cnt = 0
+                fps_t0 = now
+
+            if not self._cam_ui_pending:
+                try:
+                    im = Image.open(io.BytesIO(jpg))
+                    orig_w, orig_h = im.size
+                    if self._cam_mirror:
+                        im = im.transpose(flip_code)
+                    # 按 4:3 等比放大到适合窗口的 640x480 清晰画幅
+                    im_disp = im.resize((640, 480), resample)
+                    kb = len(jpg) / 1024.0
+                    stat_txt = (
+                        f"🟢 实时预览中 · {fps_disp:.1f} FPS  |  源分辨率 {orig_w}×{orig_h}  |  "
+                        f"{kb:.1f} KB/帧  |  延迟 {dt_ms:.0f} ms"
+                    )
+                    self._cam_ui_pending = True
+
+                    def _render(img=im_disp, st=stat_txt, g=gen):
+                        self._cam_ui_pending = False
+                        if not self._cam_streaming or self._cam_stream_gen != g:
+                            return
+                        try:
+                            photo = ImageTk.PhotoImage(img)
+                            self._cam_photo_ref = photo
+                            self.lbl_cam_video.config(image=photo, text="")
+                            self.lbl_cam_stats.config(text=st, foreground="#047857")
+                        except Exception:
+                            pass
+
+                    self._post_ui(_render)
+                except Exception:
+                    pass
+
+            rem = interval - (time.time() - t0)
+            if rem > 0.005:
+                time.sleep(rem)
+
+    def _save_live_frame(self):
+        jpg = self._cam_last_jpg
+        if not jpg:
+            if self.ai.connected:
+                jpg = self.ai.request_live_frame(timeout=2.0)
+        if not jpg:
+            messagebox.showinfo("提示", "暂无可保存的画面，请先确保机器人同网在线。")
+            return
+        snap_dir = os.path.join(APP_DIR, "snapshots")
+        os.makedirs(snap_dir, exist_ok=True)
+        path = os.path.join(snap_dir, time.strftime("cam_%Y%m%d_%H%M%S.jpg"))
+        try:
+            with open(path, "wb") as f:
+                f.write(jpg)
+            self.log(f"[摄像头] 已保存实时抓拍: {path}")
+            self.lbl_cam_stats.config(text=f"✅ 已保存抓拍到 snapshots/{os.path.basename(path)}", foreground="#047857")
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e))
 
     # ---------------- AI 界面交互 ----------------
     def _on_preset_change(self, _evt=None):
@@ -2034,6 +2276,7 @@ class DeskBotApp:
             pass
 
     def hide_to_tray(self):
+        self._stop_cam_stream(silent=True)
         if HAS_TRAY:
             self.root.withdraw()
         else:
@@ -3147,6 +3390,12 @@ class DeskBotApp:
             seat_txt = "在座" if (seated or faces > 0) else "离座"
             status_text = f"[{dev_name}] {seat_txt} (人脸:{faces} 占座:{occ}%{look_txt}) | 状态:{evt} | 离开:{away_s}s{extra}" + (f" | {bg_txt}" if bg_txt else "")
             self._post_ui(lambda t=status_text: self.lbl_face.config(text=t))
+            hud_text = (
+                f"设备: {dev_name}   |   {seat_txt}（人脸: {faces}  占座: {occ}%）   |   "
+                f"实时注视: {int(look_now) if look_now is not None else 0}% (6秒峰值: {int(look_pk) if look_pk is not None else 0}%)   |   "
+                f"状态: {evt}"
+            )
+            self._post_ui(lambda ht=hud_text: self.lbl_cam_hud.config(text=ht) if hasattr(self, "lbl_cam_hud") else None)
 
         self.disp.off_mode = self._off_mode_cache
         if self._tray_paused:
@@ -3273,6 +3522,7 @@ class DeskBotApp:
         self.root.after(2000, self.start_telemetry_timer)
 
     def quit_app(self):
+        self._stop_cam_stream(silent=True)
         try:
             self.disp.wake_and_restore("退出程序自动恢复")
         except Exception:

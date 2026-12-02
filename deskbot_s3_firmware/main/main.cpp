@@ -253,7 +253,7 @@ static bool init_camera(pixformat_t fmt = PIXFORMAT_RGB565, framesize_t fsize = 
     if (s) {
         s->set_vflip(s, 1);
         s->set_hmirror(s, 0);
-        s->set_brightness(s, 0);
+        s->set_brightness(s, 1);
         s->set_contrast(s, 1);
         s->set_saturation(s, 0);
         s->set_sharpness(s, 2);
@@ -303,15 +303,15 @@ static bool init_camera_core1(pixformat_t fmt = PIXFORMAT_RGB565, framesize_t fs
     return result;
 }
 
-// 无线/音频初始化完成后再开启高快门抗拖影参数，避免开机 BLE/Wi-Fi 校准期间抢占总线
+// 无线/音频初始化完成后再开启暗光均衡曝光参数，提升夜间/背光室内场景的人脸与注视检出率
 static void apply_camera_antiblur() {
     sensor_t *s = esp_camera_sensor_get();
     if (s) {
         s->set_exposure_ctrl(s, 1);
-        s->set_aec2(s, 0);                         // 关闭低光长曝光，显著减少运动拖影
-        s->set_ae_level(s, 0);
+        s->set_aec2(s, 1);                         // 开启 DSP 暗光自动曝光补偿，避免夜间背光画面过暗丢人脸
+        s->set_ae_level(s, 1);                     // 曝光补偿 +1 档，提升五官对比度
         s->set_gain_ctrl(s, 1);
-        s->set_gainceiling(s, GAINCEILING_16X);    // 拉高 ISO 增益上限，用高感光换快门速度
+        s->set_gainceiling(s, GAINCEILING_32X);    // 提高暗光增益上限，兼顾亮度与快门速度
     }
 }
 
@@ -427,7 +427,7 @@ static int compute_look_score(const dl::detect::result_t &r, int img_w, int img_
     float pitch_score = clamp01(1.0f - ((pitch_err > 0.14f) ? (pitch_err - 0.14f) * 2.2f : 0.0f));
 
     // 3. 检测置信度 + 人脸靠前程度加成
-    float det_score = clamp01((r.score - 0.45f) / 0.45f);
+    float det_score = clamp01((r.score - 0.38f) / 0.48f);
     float score = (0.62f * yaw_score + 0.23f * pitch_score + 0.15f * det_score) * 100.0f;
     if (score < 0.0f) score = 0.0f;
     if (score > 100.0f) score = 100.0f;
@@ -498,8 +498,8 @@ extern "C" void app_main(void) {
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     HumanFaceDetect *detector = new HumanFaceDetect(HumanFaceDetect::MSRMNP_S8_V1, false);
-    detector->set_score_thr(0.42f, 0);
-    detector->set_score_thr(0.48f, 1);
+    detector->set_score_thr(0.35f, 0);
+    detector->set_score_thr(0.40f, 1);
 
     PresenceState state = STATE_PRESENT;
     UiPage page = UI_PAGE_ROBOT;

@@ -143,7 +143,8 @@ bool DisplayUI::init() {
     buscfg.sclk_io_num = PIN_LCD_SCLK;
     buscfg.quadwp_io_num = -1;
     buscfg.quadhd_io_num = -1;
-    buscfg.max_transfer_sz = LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t);
+    // 分条带刷新（每次 40 行 = 19.2KB），避免整屏 115KB PSRAM->SPI DMA 拷贝在内部 RAM 紧张时截断底部 36 行！
+    buscfg.max_transfer_sz = LCD_WIDTH * 40 * sizeof(uint16_t);
     ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_handle_t io_handle = nullptr;
@@ -188,7 +189,13 @@ void DisplayUI::set_backlight(uint8_t percent) {
 
 void DisplayUI::flush() {
     if (!ready_) return;
-    esp_lcd_panel_draw_bitmap((esp_lcd_panel_handle_t)panel_, 0, 0, LCD_WIDTH, LCD_HEIGHT, fb_);
+    // 分 6 个 40 行条带（每条仅 19.2KB）刷屏，彻底消除整屏 115KB 单次 SPI DMA 内部缓冲不足导致的底部残影条！
+    constexpr int STRIP_H = 40;
+    for (int y = 0; y < LCD_HEIGHT; y += STRIP_H) {
+        int h = (y + STRIP_H <= LCD_HEIGHT) ? STRIP_H : (LCD_HEIGHT - y);
+        esp_lcd_panel_draw_bitmap((esp_lcd_panel_handle_t)panel_, 0, y, LCD_WIDTH, y + h,
+                                  fb_ + y * LCD_WIDTH);
+    }
 }
 
 void DisplayUI::clear(uint16_t color) {
