@@ -324,7 +324,7 @@ class NaturalAttentionEngine:
                 score -= 0.35
                 reasons.append(f"非主人({vp.score:.2f})")
         else:
-            reasons.append("未录声纹")
+            reasons.append("已关闭声纹" if vp.verdict == "DISABLED" else "未录声纹")
 
         # 5b. 视觉瞥一眼/注视线索
         if gaze_boost and g.valid:
@@ -387,6 +387,7 @@ class NaturalAttentionEngine:
             f"主人声纹匹配(相似度{vp.score:.2f})" if vp.verdict == "OWNER"
             else f"声纹略模糊(相似度{vp.score:.2f})" if vp.verdict == "UNCERTAIN"
             else f"疑似非主人(相似度{vp.score:.2f})" if vp.verdict == "OTHER"
+            else "已关闭声纹识别" if vp.verdict == "DISABLED"
             else "尚未录入声纹"
         )
         gaze_desc = g.describe_cn() if gaze_boost else "已关闭注视感知"

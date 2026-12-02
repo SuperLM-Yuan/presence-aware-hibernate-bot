@@ -1381,15 +1381,22 @@ class AiVoiceGateway:
                     self.log(f"[ASR][{name}] 忽略疑似 Whisper 幻觉: {text}")
                     continue
 
-                # 声纹比对 (~15-30ms)
-                vp_thr = float(cfg.get("vp_threshold", 0.48))
-                vp_res = self.voiceprint.verify(pcm_bytes, threshold=vp_thr)
-                g_eff = gaze_snap if (gaze_snap and gaze_snap.valid) else self.attention.get_recent_gaze(ip)
-
                 dialog_mode = str(cfg.get("dialog_mode") or ("free_talk" if cfg.get("free_talk") else "wake_word"))
-                strict_owner = bool(cfg.get("vp_strict_owner", False))
+                vp_enabled = bool(cfg.get("vp_strict_owner", False))
+                strict_owner = vp_enabled
                 allow_clarify = bool(cfg.get("allow_clarify", True))
                 gaze_boost = bool(cfg.get("gaze_boost", True))
+
+                # 声纹比对 (~15-30ms)：仅当用户勾选开启“启用主人声纹识别”时才执行，关闭则彻底跳过不拦截！
+                vp_thr = float(cfg.get("vp_threshold", 0.48))
+                if vp_enabled:
+                    vp_res = self.voiceprint.verify(pcm_bytes, threshold=vp_thr)
+                else:
+                    from voiceprint import VoiceprintResult
+                    vp_res = VoiceprintResult(
+                        enrolled=False, verdict="DISABLED", score=0.0, threshold=vp_thr, engine="disabled"
+                    )
+                g_eff = gaze_snap if (gaze_snap and gaze_snap.valid) else self.attention.get_recent_gaze(ip)
 
                 # 唤醒词检测（不含 free_talk/followup，便于三种模式共享）
                 wake_hit, wake_query = self._match_wake_word(

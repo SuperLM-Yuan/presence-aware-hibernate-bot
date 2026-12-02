@@ -1533,7 +1533,7 @@ class DeskBotApp:
 
         vp_r2 = ttk.Frame(frm_vp)
         vp_r2.pack(fill="x", pady=2)
-        ttk.Checkbutton(vp_r2, text="仅响应主人声纹（严防旁人/视频）", variable=self.vp_strict_owner_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(vp_r2, text="启用主人声纹识别（仅认主人/防旁人）", variable=self.vp_strict_owner_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(vp_r2, text="眼神/瞥视感知", variable=self.gaze_boost_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(vp_r2, text="拿不准时反问(\"问我吗?\")", variable=self.allow_clarify_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
         ttk.Label(vp_r2, text="声纹阈值:").pack(side="left")
@@ -1944,7 +1944,7 @@ class DeskBotApp:
         if info:
             vp_v = info.get("vp_verdict", "UNENROLLED")
             vp_s = float(info.get("vp_score", 0.0))
-            vp_map = {"OWNER": "主人", "UNCERTAIN": "模糊", "OTHER": "非主人", "UNENROLLED": "未录", "TOO_SHORT": "过短"}
+            vp_map = {"OWNER": "主人", "UNCERTAIN": "模糊", "OTHER": "非主人", "UNENROLLED": "未录", "DISABLED": "已关闭", "TOO_SHORT": "过短"}
             vp_str = f"声纹: {vp_map.get(vp_v, vp_v)}" + (f"({vp_s:.2f})" if info.get("vp_enrolled") else "")
             dec_str = f"最近判定: {info.get('decision', '-')} ({info.get('reason', '')[:32]})"
             txt = f"{g_str}  |  {vp_str}  |  {dec_str}"
