@@ -3,12 +3,12 @@
 > **English summary** — A desktop companion robot built on ESP32-S3.
 >
 > - **Presence detection** — dims or turns off the PC screen (DDC/CI) when you leave the desk
-> - **Voice chat** — local faster-whisper ASR → LLM → edge-tts, audio streamed to the board over Wi-Fi
-> - **Object recognition** — say "what is this?" and a camera frame is sent to a vision model
-> - **Hardware** — ESP32-S3-N16R8 (16MB flash + 8MB PSRAM) · OV3660 · INMP441 · MAX98357A · SPI LCD
-> - **PC side** — Python 3.11+ · tkinter · faster-whisper · edge-tts · bleak
+> - **Natural wake-word-free voice chat (v1.0.2)** — 3D-Speaker CAM++ neural voiceprint + 5-keypoint facial gaze + multimodal intent judge
+> - **Voice & Vision** — local faster-whisper ASR (CUDA) → LLM → edge-tts with 384KB PSRAM jitter-free speaker buffer & live PC camera preview tab
+> - **Hardware** — ESP32-S3-N16R8 (16MB flash + 8MB PSRAM) · OV3660 · INMP441 · MAX98357A · 1.54" SPI LCD
+> - **PC side** — Python 3.11+ · tkinter · faster-whisper · onnxruntime · edge-tts · bleak
 > - **Quick start** — flash the firmware → `pip install -r pc_controller/requirements.txt` → run `启动桌面控屏助手.bat`
-> - **Prebuilt Windows app** — see [Releases](../../releases)
+> - **Prebuilt Windows app & Firmware** — see [Releases](../../releases) · Full illustrated guide: [`USER_MANUAL.md`](USER_MANUAL.md) · Roadmap: [`ROADMAP_AND_UPGRADES.md`](ROADMAP_AND_UPGRADES.md)
 >
 > *Detailed documentation below is written in Chinese.*
 
@@ -20,17 +20,21 @@
 - 板子负责：摄像头、麦克风、喇叭、LCD、Wi-Fi/BLE
 - PC 负责：语音识别（faster-whisper）、大模型对话、TTS（edge-tts）、屏幕控制（DDC/CI）
 
+> 📖 **完整图文使用手册（含每项功能分步指南、双网卡黄金配网原理解析与故障排查）**：请直接阅读 **[`USER_MANUAL.md`](USER_MANUAL.md)**
+> 🗺️ **软硬件物理边界与未来升级路线图（广角镜头 / 双麦阵列 AEC / 实时双工大模型）**：见 **[`ROADMAP_AND_UPGRADES.md`](ROADMAP_AND_UPGRADES.md)**
+
 ---
 
 ## 功能
 
 | 功能 | 说明 |
 |---|---|
-| 在座感知 | 摄像头 + ESP-DL 人脸检测，判断是否有人、占座比例，自动调暗/息屏 |
-| 语音对话 | 板子麦克风 → PC 识别 → 大模型 → TTS → 板子喇叭 |
-| 拍照识物 | 说「看看这是什么」，板子抓图交给视觉大模型描述 |
-| 双通道通信 | Wi-Fi（UDP 心跳 + TCP 音频）+ BLE（配网与冗余指令） |
-| 断网容错 | 模型离线加载、播放看门狗、断链自动重连 |
+| 在座感知与双屏控屏 | 摄像头 + ESP-DL 人脸检测 + 空座背景轮廓对比，自动 DDC/CI 调暗 / 安全极黑息屏 |
+| 自然感知免唤醒对话 (v1.0.2) | 3D-Speaker CAM++ 192维神经声纹（含 3 步语音向导与一键开关）+ 5 关键点视线注视 + 拿不准时歪头反问“问我吗？” |
+| 高清语音收发 (v1.0.2) | 两级 175Hz 高通抗风扇轰鸣 + 84KB PSRAM 无丢帧上行 + 384KB PSRAM 整句无损播报（零跳音/电音） |
+| 拍照识物 & 摄像头实时画面 | 说「看看这是什么」自动抓图交给视觉大模型；PC 端独立「摄像头实时画面」页支持 2/5/8 FPS 实时取景与抓拍 |
+| 蓝牙保底 + 双网卡兼容 | 蓝牙作为配网/换网/断网绝对保底，同网 TCP `PKT_PONG` 稳定后自动省电断蓝牙；完美兼容“有线校园网 + 无线手机热点”双网卡直连 |
+| 断网容错 | 本地模型离线加载、播放看门狗、全队列线程安全无“未响应” |
 
 ## 硬件
 
@@ -113,10 +117,16 @@ deskbot_s3_firmware/          ESP32-S3 固件
   sdkconfig / sdkconfig.defaults / partitions.csv / dependencies.lock
 
 pc_controller/                PC 端（Python + tkinter）
-  deskbot_pc.py               UI、DDC 控屏、BLE/UDP/TCP 链路
-  ai_gateway.py               语音识别、大模型、TTS
+  deskbot_pc.py               UI（控屏 / AI 对话 / 实时摄像头页）、DDC 控屏、BLE/UDP/TCP 链路
+  ai_gateway.py               语音识别、大模型、TTS Burst 下发与摄像头拉流
+  voiceprint.py               3D-Speaker CAM++ 192维神经声纹引擎（ONNX Runtime）
+  natural_attention.py        多模态自然对话感知与意图状态机
   requirements.txt
   启动桌面控屏助手.bat         运行入口
+
+USER_MANUAL.md                完整图文用户使用手册（配 10 张架构/界面/配网图）
+ROADMAP_AND_UPGRADES.md       软硬件物理边界与未来升级路线图
+docs/images/                  使用手册高清配图与示意图
 ```
 
 ## 常见问题
