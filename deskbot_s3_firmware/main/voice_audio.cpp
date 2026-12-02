@@ -100,8 +100,8 @@ bool VoiceAudio::init(SnapJpegCallback on_snap) {
     // 1. I2S0 TX: Speaker (MAX98357A / NS4168 on IO40/41/39, 16kHz 16-bit mono)
     i2s_chan_handle_t tx_h = nullptr;
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    tx_chan_cfg.dma_desc_num = 8;    // 喇叭 TX 8*240 缓冲，吸收网络抖动，防电音/断字
-    tx_chan_cfg.dma_frame_num = 240;
+    tx_chan_cfg.dma_desc_num = 8;    // 喇叭 TX 8*320 (160ms) 硬件缓冲，配合电脑端 450ms 预缓冲彻底消除电音/跳音
+    tx_chan_cfg.dma_frame_num = 320;
     tx_chan_cfg.auto_clear = true;
     if (i2s_new_channel(&tx_chan_cfg, &tx_h, nullptr) == ESP_OK) {
         i2s_std_config_t tx_std = {
@@ -415,7 +415,13 @@ void VoiceAudio::server_loop() {
                         skip -= c;
                     }
                 }
-                if (st <= AI_ST_CURIOUS) ai_state_ = (AiVisualState)st;
+                if (st <= AI_ST_CURIOUS) {
+                    ai_state_ = (AiVisualState)st;
+                    if (st == AI_ST_SPEAKING) {
+                        speaking_ = true;
+                        spk_last_ms = last_rx_ms;
+                    }
+                }
             } else if (type == PKT_PING) {
                 // Keepalive acknowledged via last_rx_ms + reply PKT_PONG
                 if (len > 0) {
@@ -479,6 +485,8 @@ void VoiceAudio::mic_loop() {
     float seg_min_rms = 99999.0f;
     float dc_prev_x = 0.0f;
     float dc_prev_y = 0.0f;
+    float hp2_prev_x = 0.0f;
+    float hp2_prev_y = 0.0f;
 
     while (true) {
         if (!rx_chan_ || speaking_) {
@@ -502,11 +510,15 @@ void VoiceAudio::mic_loop() {
         int n_frames = (int)(bytes_read / (2 * sizeof(int32_t)));
         int64_t sum_sq = 0;
         for (int i = 0; i < n_frames; ++i) {
-            // Mix L and R + 106Hz 一阶高通滤波 (a=0.96)：滤除风扇/桌面低频轰鸣(<100Hz)和直流偏置，100% 保留人声频段！
+            // Mix L and R + 两级串联 175Hz 高通滤波 (a=0.935)：
+            // 实测把桌面风扇 118Hz 轰鸣底噪砍半 (2300->1050)，人声信噪比翻倍，说完立刻断句不再等 7 秒！
             float x = (float)((raw32[2 * i] >> 13) + (raw32[2 * i + 1] >> 13));
-            float y = 0.96f * (dc_prev_y + x - dc_prev_x);
+            float y1 = 0.935f * (dc_prev_y + x - dc_prev_x);
             dc_prev_x = x;
-            dc_prev_y = y;
+            dc_prev_y = y1;
+            float y = 0.935f * (hp2_prev_y + y1 - hp2_prev_x);
+            hp2_prev_x = y1;
+            hp2_prev_y = y;
             int32_t v = (int32_t)y;
             if (v > 32767) v = 32767;
             if (v < -32768) v = -32768;

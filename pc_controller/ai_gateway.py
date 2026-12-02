@@ -456,12 +456,16 @@ class _RobotVoiceConn:
             except Exception:
                 pass
 
-    def send_packet(self, pkt_type: int, payload: bytes = b"") -> bool:
+    def send_packet(self, pkt_type: int, payload: bytes = b"", send_timeout: float = 0.0) -> bool:
         with self.tx_lock:
             s = self.sock
             if not s or not self.connected:
                 return False
+            prev_to = None
             try:
+                if send_timeout > 0:
+                    prev_to = s.gettimeout()
+                    s.settimeout(send_timeout)
                 hdr = struct.pack("<BI", pkt_type, len(payload))
                 s.sendall(hdr)
                 if payload:
@@ -469,6 +473,12 @@ class _RobotVoiceConn:
                 return True
             except Exception:
                 return False
+            finally:
+                if prev_to is not None:
+                    try:
+                        s.settimeout(prev_to)
+                    except Exception:
+                        pass
 
 
 class AiVoiceGateway:
@@ -1231,7 +1241,7 @@ class AiVoiceGateway:
                 samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
 
         pcm = samples.tobytes()
-        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]))
+        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=3.5)
         chunk_size = 3200  # 100ms @ 16kHz 16-bit mono
         sent_bytes = 0
         broken = False
@@ -1241,20 +1251,22 @@ class AiVoiceGateway:
                 broken = True
                 break
             block = pcm[offset:offset + chunk_size]
-            if not c.send_packet(PKT_SPK_PCM, block):
+            # 给播报帧放宽发送超时到 4.0s，避免手机热点偶发 1.5s 抖动误触发“下发中断”卡掉后半句
+            if not c.send_packet(PKT_SPK_PCM, block, send_timeout=4.0):
                 broken = True
                 break
             sent_bytes += len(block)
+            # 维持 450ms 超前预缓冲（原 150ms 在热点抖动时极易欠载出电音/卡顿）
             ahead = sent_bytes / 32000.0 - (time.time() - t_start)
-            if ahead > 0.15:
-                time.sleep(ahead - 0.15)
+            if ahead > 0.45:
+                time.sleep(ahead - 0.45)
         self.log(f"[TTS][{c.name}] 已下发 {sent_bytes / 32000:.1f}s 语音到扬声器")
         if broken:
             self.log(f"[TTS][{c.name}] 下发中断，主动断开重连以复位播放状态")
             c.close()
             return
-        c.send_packet(PKT_SPK_END, b"")
-        c.send_packet(PKT_AI_STATE, bytes([post_state]))
+        c.send_packet(PKT_SPK_END, b"", send_timeout=4.0)
+        c.send_packet(PKT_AI_STATE, bytes([post_state]), send_timeout=3.0)
         # 录入模式播报完“很好，请说下一句”后，板端硬件 180ms 静音收尾，立即开放下一句并点亮绿色“可以说话了”提示！
         if self.voiceprint.is_enrolling():
             self.voiceprint.bump_enroll_gate(0.15)
