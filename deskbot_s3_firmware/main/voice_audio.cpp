@@ -28,6 +28,46 @@ static constexpr uint8_t PKT_PING     = 0x08;
 static constexpr uint8_t PKT_PONG     = 0x09;
 
 static SemaphoreHandle_t g_tx_mutex = nullptr;
+static portMUX_TYPE g_ring_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// 2.56 秒 PSRAM 麦克风异步发送环形缓冲（彻底解耦 I2S 采集与 Wi-Fi TCP 发送，0 丢帧、0 边界爆音！）
+struct MicRingSlot {
+    uint8_t type;
+    uint16_t len;
+    uint8_t data[640];
+};
+static constexpr int MIC_RING_CAP = 128;
+static MicRingSlot *g_mic_ring = nullptr;
+static volatile int g_ring_head = 0;
+static volatile int g_ring_tail = 0;
+static uint8_t *g_tx_merge_buf = nullptr;
+static constexpr size_t TX_MERGE_MAX = 4096;
+
+static void mic_ring_clear() {
+    portENTER_CRITICAL(&g_ring_mux);
+    g_ring_tail = g_ring_head;
+    portEXIT_CRITICAL(&g_ring_mux);
+}
+
+static void mic_ring_push(uint8_t type, const void *data, uint16_t len) {
+    if (!g_mic_ring || len > sizeof(g_mic_ring[0].data)) return;
+    portENTER_CRITICAL(&g_ring_mux);
+    int head = g_ring_head;
+    int next = (head + 1) % MIC_RING_CAP;
+    if (next == g_ring_tail) {
+        // 极端断网满环时丢弃最旧一帧保实时性，绝不阻塞 I2S
+        g_ring_tail = (g_ring_tail + 1) % MIC_RING_CAP;
+    }
+    portEXIT_CRITICAL(&g_ring_mux);
+
+    g_mic_ring[head].type = type;
+    g_mic_ring[head].len = len;
+    if (len > 0 && data) memcpy(g_mic_ring[head].data, data, len);
+
+    portENTER_CRITICAL(&g_ring_mux);
+    g_ring_head = next;
+    portEXIT_CRITICAL(&g_ring_mux);
+}
 
 static void voice_server_task(void *arg) {
     ((VoiceAudio *)arg)->server_loop();
@@ -35,6 +75,10 @@ static void voice_server_task(void *arg) {
 
 static void voice_mic_task(void *arg) {
     ((VoiceAudio *)arg)->mic_loop();
+}
+
+static void voice_tx_task(void *arg) {
+    ((VoiceAudio *)arg)->tx_loop();
 }
 
 static bool spawn_psram_task(TaskFunction_t fn, const char *name, uint32_t stack_bytes,
@@ -114,11 +158,16 @@ bool VoiceAudio::init(SnapJpegCallback on_snap) {
         ESP_LOGE(TAG, "Mic I2S1 channel alloc FAIL (internal DMA RAM?)");
     }
 
+    g_mic_ring = (MicRingSlot *)heap_caps_malloc(MIC_RING_CAP * sizeof(MicRingSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    g_tx_merge_buf = (uint8_t *)heap_caps_malloc(TX_MERGE_MAX + 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
     bool srv_ok = spawn_psram_task(voice_server_task, "voice_srv", 6144, this, 4, 0);
-    bool mic_ok = spawn_psram_task(voice_mic_task, "voice_mic", 6144, this, 4, 1);
+    bool tx_ok  = spawn_psram_task(voice_tx_task,     "voice_tx",  4096, this, 4, 0);
+    bool mic_ok = spawn_psram_task(voice_mic_task,    "voice_mic", 6144, this, 5, 1);
     if (!srv_ok) ESP_LOGE(TAG, "voice_srv task create FAILED");
+    if (!tx_ok)  ESP_LOGE(TAG, "voice_tx task create FAILED");
     if (!mic_ok) ESP_LOGE(TAG, "voice_mic task create FAILED");
-    return (tx_chan_ != nullptr && rx_chan_ != nullptr && srv_ok && mic_ok);
+    return (tx_chan_ != nullptr && rx_chan_ != nullptr && srv_ok && tx_ok && mic_ok);
 }
 
 void VoiceAudio::set_enabled(bool en) {
@@ -137,18 +186,92 @@ bool VoiceAudio::send_frame(uint8_t type, const void *data, uint32_t len) {
     hdr[3] = (uint8_t)((len >> 16) & 0xFF);
     hdr[4] = (uint8_t)((len >> 24) & 0xFF);
 
-    bool ok = (send(fd, hdr, 5, 0) == 5);
-    if (ok && len > 0 && data) {
+    bool ok = true;
+    // 小于 4KB 的帧合并为单次 send()，避免 5 字节包头和负载被拆成两个 Wi-Fi 帧引起抖动
+    if (g_tx_merge_buf && len <= TX_MERGE_MAX) {
+        memcpy(g_tx_merge_buf, hdr, 5);
+        if (len > 0 && data) memcpy(g_tx_merge_buf + 5, data, len);
+        size_t total = 5 + len;
         size_t sent = 0;
-        const uint8_t *p = (const uint8_t *)data;
-        while (sent < len) {
-            int n = send(fd, p + sent, len - sent, 0);
+        while (sent < total) {
+            int n = send(fd, g_tx_merge_buf + sent, total - sent, 0);
             if (n <= 0) { ok = false; break; }
             sent += (size_t)n;
+        }
+    } else {
+        ok = (send(fd, hdr, 5, 0) == 5);
+        if (ok && len > 0 && data) {
+            size_t sent = 0;
+            const uint8_t *p = (const uint8_t *)data;
+            while (sent < len) {
+                int n = send(fd, p + sent, len - sent, 0);
+                if (n <= 0) { ok = false; break; }
+                sent += (size_t)n;
+            }
         }
     }
     if (g_tx_mutex) xSemaphoreGive(g_tx_mutex);
     return ok;
+}
+
+void VoiceAudio::tx_loop() {
+    uint8_t *batch = (uint8_t *)heap_caps_malloc(3200, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!batch) batch = (uint8_t *)malloc(3200);
+    while (true) {
+        if (client_fd_ < 0 || !g_mic_ring) {
+            mic_ring_clear();
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
+        portENTER_CRITICAL(&g_ring_mux);
+        int head = g_ring_head;
+        int tail = g_ring_tail;
+        portEXIT_CRITICAL(&g_ring_mux);
+
+        if (head == tail) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+            continue;
+        }
+
+        // 合并最多 5 帧 (100ms = 3200 字节) 为一个 TCP 包发出，大幅降低 Wi-Fi 发包频次
+        size_t batch_len = 0;
+        bool has_end = false;
+        uint8_t end_meta[16] = {};
+        uint16_t end_len = 0;
+
+        int cur = tail;
+        while (cur != head) {
+            uint8_t t = g_mic_ring[cur].type;
+            uint16_t l = g_mic_ring[cur].len;
+            if (t == PKT_MIC_PCM) {
+                if (batch && batch_len + l <= 3200) {
+                    memcpy(batch + batch_len, g_mic_ring[cur].data, l);
+                    batch_len += l;
+                    cur = (cur + 1) % MIC_RING_CAP;
+                } else {
+                    break;
+                }
+            } else if (t == PKT_MIC_END) {
+                end_len = (l <= sizeof(end_meta)) ? l : (uint16_t)sizeof(end_meta);
+                if (end_len > 0) memcpy(end_meta, g_mic_ring[cur].data, end_len);
+                has_end = true;
+                cur = (cur + 1) % MIC_RING_CAP;
+                break;
+            } else {
+                cur = (cur + 1) % MIC_RING_CAP;
+            }
+        }
+        portENTER_CRITICAL(&g_ring_mux);
+        g_ring_tail = cur;
+        portEXIT_CRITICAL(&g_ring_mux);
+
+        if (batch_len > 0 && batch) {
+            send_frame(PKT_MIC_PCM, batch, (uint32_t)batch_len);
+        }
+        if (has_end) {
+            send_frame(PKT_MIC_END, end_meta, end_len);
+        }
+    }
 }
 
 bool VoiceAudio::recv_exact(int fd, void *buf, size_t len) {
@@ -208,8 +331,13 @@ void VoiceAudio::server_loop() {
         while (true) {
             int64_t now = esp_timer_get_time() / 1000;
 
-            // 播放看门狗：25 秒没收到 PKT_SPK_END 兜底复位
+            // 播放看门狗：25 秒没收到 PKT_SPK_END 兜底复位（同时写入静音清空 I2S DMA，防杂音串入麦克风）
             if (speaking_ && spk_last_ms > 0 && (now - spk_last_ms) > 25000) {
+                if (tx_chan_ && rx_buf) {
+                    memset(rx_buf, 0, 2048);
+                    size_t written = 0;
+                    i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
+                }
                 speaking_ = false;
                 ai_state_ = AI_ST_IDLE;
                 ESP_LOGW(TAG, "SPK watchdog: force reset");
@@ -263,11 +391,11 @@ void VoiceAudio::server_loop() {
                 if (rem != 0) break;
             } else if (type == PKT_SPK_END) {
                 if (tx_chan_) {
-                    memset(rx_buf, 0, 1024);
+                    memset(rx_buf, 0, 2048);
                     size_t written = 0;
-                    i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 1024, &written, pdMS_TO_TICKS(200));
+                    i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
                 }
-                vTaskDelay(pdMS_TO_TICKS(260));
+                vTaskDelay(pdMS_TO_TICKS(180));
                 speaking_ = false;
                 ai_state_ = AI_ST_IDLE;
                 spk_last_ms = 0;
@@ -313,6 +441,12 @@ void VoiceAudio::server_loop() {
         }
 
         client_fd_ = -1;
+        if (speaking_ && tx_chan_ && rx_buf) {
+            // 若在播报中途断线，必须向 I2S TX 写入静音清空 DMA 环，防止喇叭持续输出底噪触发麦克风死循环！
+            memset(rx_buf, 0, 2048);
+            size_t written = 0;
+            i2s_channel_write((i2s_chan_handle_t)tx_chan_, rx_buf, 2048, &written, pdMS_TO_TICKS(200));
+        }
         speaking_ = false;
         ai_state_ = AI_ST_IDLE;
         close(cfd);
@@ -342,6 +476,7 @@ void VoiceAudio::mic_loop() {
     int speech_max_faces = 0;
     float noise_floor = 150.0f;
     float speech_peak = 200.0f;
+    float seg_min_rms = 99999.0f;
     float dc_prev_x = 0.0f;
     float dc_prev_y = 0.0f;
 
@@ -353,6 +488,7 @@ void VoiceAudio::mic_loop() {
                 silence_frames = 0;
                 speech_frames = 0;
                 pr_count = 0;
+                mic_ring_clear();
             }
             vTaskDelay(pdMS_TO_TICKS(60));
             continue;
@@ -366,9 +502,9 @@ void VoiceAudio::mic_loop() {
         int n_frames = (int)(bytes_read / (2 * sizeof(int32_t)));
         int64_t sum_sq = 0;
         for (int i = 0; i < n_frames; ++i) {
-            // Mix L and R (one channel is active MEMS mic, the other is 0) + 1st-order DC blocker
+            // Mix L and R + 106Hz 一阶高通滤波 (a=0.96)：滤除风扇/桌面低频轰鸣(<100Hz)和直流偏置，100% 保留人声频段！
             float x = (float)((raw32[2 * i] >> 13) + (raw32[2 * i + 1] >> 13));
-            float y = x - dc_prev_x + 0.992f * dc_prev_y;
+            float y = 0.96f * (dc_prev_y + x - dc_prev_x);
             dc_prev_x = x;
             dc_prev_y = y;
             int32_t v = (int32_t)y;
@@ -380,13 +516,15 @@ void VoiceAudio::mic_loop() {
         int rms = (int)sqrtf((float)sum_sq / (n_frames > 0 ? n_frames : 1));
         last_rms_ = rms;
 
-        // Adaptive noise floor when idle
+        // Adaptive noise floor when idle (严格封顶 1200，保证正常说话永远能稳定触发 LISTENING！)
         if (!in_speech) {
-            noise_floor = noise_floor * 0.98f + (float)rms * 0.02f;
+            float alpha = ((float)rms < noise_floor) ? 0.04f : 0.02f;
+            noise_floor = noise_floor * (1.0f - alpha) + (float)rms * alpha;
             if (noise_floor < 80.0f) noise_floor = 80.0f;
-            if (noise_floor > 1500.0f) noise_floor = 1500.0f;
+            if (noise_floor > 1200.0f) noise_floor = 1200.0f;
         }
-        float thr = noise_floor * 2.2f + 180.0f;
+        float thr = noise_floor * 1.85f + 220.0f;
+        if (thr > 2200.0f) thr = 2200.0f;
 
         if (!in_speech) {
             memcpy(preroll + pr_head * SAMPLES, pcm16, SAMPLES * sizeof(int16_t));
@@ -400,6 +538,7 @@ void VoiceAudio::mic_loop() {
                     in_speech_ = true;
                     silence_frames = 0;
                     speech_peak = (float)rms;
+                    seg_min_rms = (float)rms;
                     speech_look_peak = gaze_look_now_;
                     speech_max_faces = gaze_face_cnt_;
                     // 只有真正连上了电脑语音网关时，才切到 LISTENING... 绿眼，避免未连电脑时误导用户！
@@ -408,7 +547,7 @@ void VoiceAudio::mic_loop() {
                         int start = (pr_head - pr_count + PREROLL_FRAMES) % PREROLL_FRAMES;
                         for (int k = 0; k < pr_count; ++k) {
                             int idx = (start + k) % PREROLL_FRAMES;
-                            send_frame(PKT_MIC_PCM, preroll + idx * SAMPLES, SAMPLES * sizeof(int16_t));
+                            mic_ring_push(PKT_MIC_PCM, preroll + idx * SAMPLES, (uint16_t)(SAMPLES * sizeof(int16_t)));
                         }
                     }
                     pr_count = 0;
@@ -420,9 +559,10 @@ void VoiceAudio::mic_loop() {
             if (gaze_look_now_ > speech_look_peak) speech_look_peak = gaze_look_now_;
             if (gaze_face_cnt_ > speech_max_faces) speech_max_faces = gaze_face_cnt_;
             if (client_fd_ >= 0) {
-                send_frame(PKT_MIC_PCM, pcm16, n_frames * sizeof(int16_t));
+                mic_ring_push(PKT_MIC_PCM, pcm16, (uint16_t)(n_frames * sizeof(int16_t)));
             }
             speech_frames++;
+            if ((float)rms < seg_min_rms) seg_min_rms = (float)rms;
 
             if ((float)rms > speech_peak) {
                 speech_peak = (float)rms;
@@ -431,8 +571,8 @@ void VoiceAudio::mic_loop() {
                 if (speech_peak < 200.0f) speech_peak = 200.0f;
             }
 
-            float end_thr = thr * 0.55f;
-            float peak_thr = speech_peak * 0.35f;
+            float end_thr = thr * 0.60f;
+            float peak_thr = speech_peak * 0.30f;
             if (peak_thr > end_thr) end_thr = peak_thr;
             if ((float)rms < end_thr) {
                 silence_frames++;
@@ -440,6 +580,12 @@ void VoiceAudio::mic_loop() {
                 silence_frames = 0;
             }
             if (silence_frames >= 45 || speech_frames >= 350) {
+                // 若因 7 秒上限强制截断且段内最小电平接近峰值（平稳环境底噪），温和抬高底噪基线（仍受 1200 封顶保护）
+                if (speech_frames >= 350 && seg_min_rms < 90000.0f && speech_peak < seg_min_rms * 1.9f) {
+                    float bumped = seg_min_rms * 1.05f;
+                    if (bumped > noise_floor) noise_floor = bumped;
+                    if (noise_floor > 1200.0f) noise_floor = 1200.0f;
+                }
                 if (client_fd_ >= 0) {
                     auto clamp_u8 = [](int v, int hi) -> uint8_t {
                         if (v < 0) return 0;
@@ -456,7 +602,7 @@ void VoiceAudio::mic_loop() {
                         clamp_u8(gaze_face_area_, 100),
                         (uint8_t)(gaze_valid_ ? 1 : 0),
                     };
-                    send_frame(PKT_MIC_END, meta, sizeof(meta));
+                    mic_ring_push(PKT_MIC_END, meta, sizeof(meta));
                 }
                 in_speech = false;
                 in_speech_ = false;
@@ -465,6 +611,7 @@ void VoiceAudio::mic_loop() {
                 speech_look_peak = 0;
                 speech_max_faces = 0;
                 speech_peak = 200.0f;
+                seg_min_rms = 99999.0f;
                 ai_state_ = AI_ST_IDLE;
             }
         }

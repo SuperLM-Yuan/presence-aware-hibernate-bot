@@ -1076,6 +1076,13 @@ class VoiceprintEnrollDialog:
         if stage == "analyzing":
             self.lbl_state.config(text=f"⏳ 已收到语音（{info.get('detail', '')}），正在提取声纹…", fg="#7c3aed")
             return
+        if stage == "ready":
+            next_idx = collected + 1
+            self.lbl_state.config(
+                text=f"🟢 可以说话了！请直接对着机器人说第 {next_idx} / {self.target} 句",
+                fg="#15803d",
+            )
+            return
         if info.get("accepted") is False or stage == "rejected":
             self.lbl_state.config(text=f"⚠ {info.get('reason', '未采纳，请再说一遍')}", fg="#d97706")
             return
@@ -1092,9 +1099,10 @@ class VoiceprintEnrollDialog:
                 self.lbl_heard.config(text=f"最后一句识别：{heard} ({sec:.1f}s)")
             else:
                 self._render_step(collected)
-                rem = self.target - collected
-                say = "很好！最后再说一句。" if rem == 1 else "很好！请接着说下一句。"
-                self.lbl_state.config(text=f"✅ 第 {collected} 句通过！机器人已说：“{say}”", fg="#15803d")
+                self.lbl_state.config(
+                    text=f"🔊 第 {collected} 句通过！机器人提示中（约 1 秒后变绿即可开口）…",
+                    fg="#0369a1",
+                )
                 self.lbl_heard.config(text=f"刚才听到：{heard} ({sec:.1f}s)")
 
     def _handle_restart(self):
@@ -1852,6 +1860,7 @@ class DeskBotApp:
                 "提示：若开启了 Clash / Meta 代理的 TUN 模式，请关闭 TUN 或在代理里放行局域网网段。",
             )
             return
+        self.ai.prewarm_enroll_tts()
         self.ai.voiceprint.begin_enrollment(
             target_samples=target_samples, append=append, on_update=self._on_vp_enroll_update
         )
@@ -1867,6 +1876,7 @@ class DeskBotApp:
         )
 
     def _restart_vp_wizard(self, target_samples: int, append: bool):
+        self.ai.prewarm_enroll_tts()
         self.ai.voiceprint.begin_enrollment(
             target_samples=target_samples, append=append, on_update=self._on_vp_enroll_update
         )
@@ -2299,9 +2309,15 @@ class DeskBotApp:
             for rec in self.devices.values():
                 did = rec["id"]
                 w_last = float(rec.get("wifi_last_seen") or 0)
-                wifi_fresh = bool(rec.get("ip")) and w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
+                ip_cur = rec.get("ip") or ""
+                # 若 TCP 19528 语音通道在最近 8 秒内持续有真实收包（音频/PONG/拍照），说明 Wi-Fi 绝对畅通，
+                # 绝不能因手机热点偶发丢 1~2 个 UDP 心跳包而误判“Wi-Fi断开”去杀 TCP 和反复拉起蓝牙！
+                if ip_cur and self.ai.is_tcp_alive(ip_cur, 8.0):
+                    w_last = now
+                    rec["wifi_last_seen"] = now
+                wifi_fresh = bool(ip_cur) and w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
                 ble_fresh = bool(rec.get("ble_address")) and (now - float(rec.get("ble_last_seen") or 0)) <= 16.0
-                is_wifi_conn = did in self.wifi_connected_ids and bool(rec.get("ip"))
+                is_wifi_conn = did in self.wifi_connected_ids and bool(ip_cur)
                 is_ble_conn = did in ble_conns
 
                 if is_wifi_conn and not wifi_fresh and w_last > 0:

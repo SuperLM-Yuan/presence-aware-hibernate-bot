@@ -40,6 +40,7 @@ public:
     // Internal task loops
     void server_loop();
     void mic_loop();
+    void tx_loop();
 
 private:
     void *tx_chan_ = nullptr; // i2s_chan_handle_t speaker

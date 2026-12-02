@@ -444,6 +444,7 @@ class _RobotVoiceConn:
         self.last_diag = ""
         self.last_diag_t = 0.0
         self.has_pong = False
+        self.last_rx_t = 0.0
 
     def close(self):
         s = self.sock
@@ -507,6 +508,8 @@ class AiVoiceGateway:
         self._asr_cool_until = 0.0
 
         self._history = []      # 共享对话上下文
+        self._last_chat_t = 0.0
+        self._tts_cache = {}    # (voice, text) -> mp3_bytes（声纹引导等固定短语 0ms 零等待播报）
         self._followup_until = {}  # ip -> timestamp
         self._busy = False
 
@@ -529,6 +532,41 @@ class AiVoiceGateway:
     def connected_ips(self):
         with self._conns_lock:
             return {ip for ip, c in self._conns.items() if c.connected}
+
+    def is_tcp_alive(self, ip: str, max_age: float = 8.0) -> bool:
+        """只要 TCP 19528 通道在最近 max_age 秒内有真实收包（音频/PONG/拍照），说明 Wi-Fi 绝对畅通，避免 UDP 抖动引发假断线！"""
+        with self._conns_lock:
+            c = self._conns.get(ip)
+        return bool(c and c.connected and c.last_rx_t > 0 and (time.time() - c.last_rx_t) <= max_age)
+
+    def prewarm_enroll_tts(self):
+        """打开声纹向导时后台预合成 3 条极简语音提示，让第 1→2→3 句切换 0 秒等待。"""
+        if not HAS_TTS:
+            return
+        cfg = self.get_cfg()
+        voice = cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")
+        phrases = ("很好，请说下一句。", "很好，最后一句。", "太棒了，主人声纹录入完成！")
+
+        def _warm():
+            for p in phrases:
+                key = (voice, p)
+                if key in self._tts_cache:
+                    continue
+                try:
+                    async def _s(txt=p):
+                        comm = edge_tts.Communicate(txt, voice=voice)
+                        chunks = []
+                        async for item in comm.stream():
+                            if item["type"] == "audio":
+                                chunks.append(item["data"])
+                        return b"".join(chunks)
+                    mp3 = asyncio.run(_s())
+                    if mp3:
+                        self._tts_cache[key] = mp3
+                except Exception:
+                    pass
+
+        threading.Thread(target=_warm, daemon=True, name="tts_prewarm").start()
 
     def _get_conn(self, ip: str = ""):
         with self._conns_lock:
@@ -799,6 +837,7 @@ class AiVoiceGateway:
                 s.settimeout(1.5)
                 c.sock = s
                 c.connected = True
+                c.last_rx_t = time.time()
                 c.last_diag = ""
                 self.log(f"[AI语音] 已直连 {c.name} 语音视觉通道 {c.ip}:{VOICE_TCP_PORT}" + (f" (本机 {local_ip})" if local_ip else "") + "!")
                 self._refresh_status()
@@ -827,6 +866,7 @@ class AiVoiceGateway:
                             if payload is None:
                                 break
 
+                    c.last_rx_t = time.time()
                     if pkt_type == PKT_PONG:
                         c.has_pong = True
                         continue
@@ -1083,6 +1123,9 @@ class AiVoiceGateway:
         if extra_system:
             sys_prompt = sys_prompt + "\n\n" + extra_system
         messages = [{"role": "system", "content": sys_prompt}]
+        # 超过 2 分钟没对话自动清空旧上下文，避免几分钟前的“拍照”上下文误导现在的“现在几点”
+        if self._history and (time.time() - self._last_chat_t) > 120.0:
+            self._history.clear()
         messages.extend(self._history[-6:])
 
         if jpg_bytes:
@@ -1133,6 +1176,7 @@ class AiVoiceGateway:
 
         if save_history:
             # 保存纯文本对话历史（不存 base64 防止 token 膨胀）
+            self._last_chat_t = time.time()
             self._history.append({"role": "user", "content": user_text})
             self._history.append({"role": "assistant", "content": reply})
             if len(self._history) > 12:
@@ -1151,20 +1195,27 @@ class AiVoiceGateway:
         if not spoken:
             return
 
-        async def _synth_mp3():
-            comm = edge_tts.Communicate(spoken, voice=voice)
-            chunks = []
-            async for item in comm.stream():
-                if item["type"] == "audio":
-                    chunks.append(item["data"])
-            return b"".join(chunks)
+        cache_key = (voice, spoken)
+        mp3_bytes = self._tts_cache.get(cache_key)
+        if mp3_bytes:
+            self.log(f"[TTS][{c.name}] 命中预合成缓存 {len(mp3_bytes) / 1024:.1f}KB (0.0s)")
+        else:
+            async def _synth_mp3():
+                comm = edge_tts.Communicate(spoken, voice=voice)
+                chunks = []
+                async for item in comm.stream():
+                    if item["type"] == "audio":
+                        chunks.append(item["data"])
+                return b"".join(chunks)
 
-        t_syn = time.time()
-        mp3_bytes = asyncio.run(_synth_mp3())
-        if not mp3_bytes:
-            self.log("[TTS] edge-tts 返回空音频，未下发")
-            return
-        self.log(f"[TTS][{c.name}] 合成完成 {len(mp3_bytes) / 1024:.1f}KB / {time.time() - t_syn:.1f}s")
+            t_syn = time.time()
+            mp3_bytes = asyncio.run(_synth_mp3())
+            if not mp3_bytes:
+                self.log("[TTS] edge-tts 返回空音频，未下发")
+                return
+            self.log(f"[TTS][{c.name}] 合成完成 {len(mp3_bytes) / 1024:.1f}KB / {time.time() - t_syn:.1f}s")
+            if len(spoken) <= 18 and len(self._tts_cache) < 24:
+                self._tts_cache[cache_key] = mp3_bytes
 
         decoded = miniaudio.decode(
             mp3_bytes,
@@ -1204,9 +1255,10 @@ class AiVoiceGateway:
             return
         c.send_packet(PKT_SPK_END, b"")
         c.send_packet(PKT_AI_STATE, bytes([post_state]))
-        # 录入模式播报完“很好！请接着说下一句”后，抬高接收门槛 0.5s 防止尾音回声被误收
+        # 录入模式播报完“很好，请说下一句”后，板端硬件 180ms 静音收尾，立即开放下一句并点亮绿色“可以说话了”提示！
         if self.voiceprint.is_enrolling():
-            self.voiceprint.bump_enroll_gate(0.5)
+            self.voiceprint.bump_enroll_gate(0.15)
+            self.voiceprint.notify_stage("ready", "")
 
     def _schedule_curious_timeout(self, ip: str, wait_sec: float = 13.5):
         def _clear():
@@ -1255,11 +1307,20 @@ class AiVoiceGateway:
 
             try:
                 self._busy = True
-                # ---- 主人声纹录入模式：先丢弃打开向导之前/机器人播报期间录到的旧音频！ ----
+                # ---- 主人声纹录入模式：丢弃向导打开前旧音频，但若用户略早开口则智能裁掉前半段保留后半段有效人声 ----
                 if self.voiceprint.is_enrolling():
-                    if seg_start_t < self.voiceprint.enroll_accept_after():
-                        self.log(f"[声纹][{name}] 忽略向导打开前残留的旧语音段，等待你重新开口…")
-                        continue
+                    accept_after = self.voiceprint.enroll_accept_after()
+                    if seg_start_t < accept_after:
+                        seg_dur = len(pcm_bytes) / 32000.0
+                        seg_end_t = seg_start_t + seg_dur
+                        after_sec = seg_end_t - accept_after
+                        if after_sec >= 0.9:
+                            # 裁掉 accept_after 之前的回声/旧缓冲，保留用户真正说的话！
+                            trim_bytes = int((accept_after - seg_start_t) * 32000) & ~1
+                            pcm_bytes = pcm_bytes[trim_bytes:]
+                        else:
+                            self.log(f"[声纹][{name}] 忽略向导打开前/播报期残留的旧语音段，等待你重新开口…")
+                            continue
                     t0 = time.time()
                     text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
                     clean_t = re.sub(r"[\s，。！？,.!?、]+", "", text or "")
@@ -1276,13 +1337,13 @@ class AiVoiceGateway:
                             col_n = info["collected"]
                             tgt_n = info["target"]
                             rem = tgt_n - col_n
-                            # 先抬高门槛，等机器人说完提示后再收下一句
-                            self.voiceprint.bump_enroll_gate(3.5)
+                            # 缓存短提示约 1.2s，播报结束时 _speak_to_board 会立刻重置 gate 并点亮绿色“可以说话了”
+                            self.voiceprint.bump_enroll_gate(1.8)
                             self.on_chat("sys", f"已录入主人声纹 {col_n}/{tgt_n}（听到“{text}”），请再说 {rem} 句")
                             if rem == 1:
-                                self._enqueue_tts(ip, "很好！最后再说一句。", cfg)
+                                self._enqueue_tts(ip, "很好，最后一句。", cfg)
                             else:
-                                self._enqueue_tts(ip, "很好！请接着说下一句。", cfg)
+                                self._enqueue_tts(ip, "很好，请说下一句。", cfg)
                     else:
                         self.log(f"[声纹] 样本未采纳: {info.get('reason')}")
                     continue
