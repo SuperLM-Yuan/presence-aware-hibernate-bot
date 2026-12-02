@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -361,6 +362,78 @@ static void mute_speaker_pins() {
     gpio_set_level(PIN_SPK_DOUT, 0);
 }
 
+// 基于 ESP-DL MNP 输出的 5 个面部关键点（几何排序：上2=双眼、中1=鼻尖、下2=双嘴角）
+// 实时估算用户正对机器人的“注视度” (0..100)，用于捕捉“瞥一眼就说话”的自然交互意图。
+static int compute_look_score(const dl::detect::result_t &r, int img_w, int img_h, int &out_area_pct) {
+    int bw = r.box[2] - r.box[0];
+    int bh = r.box[3] - r.box[1];
+    if (bw < 1) bw = 1;
+    if (bh < 1) bh = 1;
+    int total_px = (img_w > 0 && img_h > 0) ? (img_w * img_h) : (320 * 240);
+    int area_pct = (bw * bh * 100) / total_px;
+    if (area_pct > 100) area_pct = 100;
+    out_area_pct = area_pct;
+
+    auto clamp01 = [](float v) -> float {
+        if (v < 0.0f) return 0.0f;
+        if (v > 1.0f) return 1.0f;
+        return v;
+    };
+
+    if (r.keypoint.size() < 10) {
+        float base = clamp01((r.score - 0.40f) / 0.50f);
+        return (int)(20.0f + base * 65.0f);
+    }
+
+    struct Pt { int x; int y; };
+    Pt pts[5];
+    for (int i = 0; i < 5; ++i) {
+        pts[i] = { r.keypoint[2 * i], r.keypoint[2 * i + 1] };
+    }
+    // 按 y 升序排列：0,1=双眼，2=鼻尖，3,4=双嘴角（与模型具体关键点编号顺序无关）
+    for (int i = 0; i < 5; ++i) {
+        for (int j = i + 1; j < 5; ++j) {
+            if (pts[j].y < pts[i].y) {
+                Pt tmp = pts[i];
+                pts[i] = pts[j];
+                pts[j] = tmp;
+            }
+        }
+    }
+    Pt eye_l = (pts[0].x <= pts[1].x) ? pts[0] : pts[1];
+    Pt eye_r = (pts[0].x <= pts[1].x) ? pts[1] : pts[0];
+    Pt nose  = pts[2];
+    Pt mou_l = (pts[3].x <= pts[4].x) ? pts[3] : pts[4];
+    Pt mou_r = (pts[3].x <= pts[4].x) ? pts[4] : pts[3];
+
+    float eye_w = (float)(eye_r.x - eye_l.x);
+    if (eye_w < 6.0f) eye_w = 6.0f;
+    float eye_mx = 0.5f * (float)(eye_l.x + eye_r.x);
+    float eye_my = 0.5f * (float)(eye_l.y + eye_r.y);
+    float mou_mx = 0.5f * (float)(mou_l.x + mou_r.x);
+    float mou_my = 0.5f * (float)(mou_l.y + mou_r.y);
+
+    // 1. 水平偏航（Yaw）：转头看显示器或跟旁边人说话时，鼻尖/嘴中心会明显偏离双眼中心
+    float yaw_nose = fabsf((float)nose.x - eye_mx) / (0.5f * eye_w);
+    float yaw_mou  = fabsf(mou_mx - eye_mx) / (0.5f * eye_w);
+    float yaw_err  = 0.72f * yaw_nose + 0.28f * yaw_mou;
+    float yaw_score = clamp01(1.0f - yaw_err * 0.85f);
+
+    // 2. 俯仰（Pitch）：低头看键盘/手机时鼻尖相对眼-嘴比例偏大
+    float face_h = mou_my - eye_my;
+    if (face_h < 8.0f) face_h = 8.0f;
+    float pitch_ratio = ((float)nose.y - eye_my) / face_h;
+    float pitch_err = fabsf(pitch_ratio - 0.50f);
+    float pitch_score = clamp01(1.0f - ((pitch_err > 0.14f) ? (pitch_err - 0.14f) * 2.2f : 0.0f));
+
+    // 3. 检测置信度 + 人脸靠前程度加成
+    float det_score = clamp01((r.score - 0.45f) / 0.45f);
+    float score = (0.62f * yaw_score + 0.23f * pitch_score + 0.15f * det_score) * 100.0f;
+    if (score < 0.0f) score = 0.0f;
+    if (score > 100.0f) score = 100.0f;
+    return (int)(score + 0.5f);
+}
+
 extern "C" void app_main(void) {
     g_cam_mutex = xSemaphoreCreateMutex();
     mute_speaker_pins();
@@ -441,6 +514,13 @@ extern "C" void app_main(void) {
     int64_t last_bg_save_ms = -30000; // 自适应背景写 NVS 节流（30s 一次）
     int face_cx_norm = 0;
     int face_cy_norm = 0;
+    int last_look_now = 0;
+    int last_face_area = 0;
+    int last_faces_found = 0;
+    FaceBox last_best_box = {};
+    struct GlanceEntry { int64_t ts_ms; int score; };
+    GlanceEntry glance_ring[24] = {};
+    int glance_head = 0;
     uint32_t loop_cnt = 0;
 
     bool btn_prev = false;
@@ -522,10 +602,14 @@ extern "C" void app_main(void) {
             bool active_motion = (motion_score >= 6);
             body_present = seated_by_bg || active_motion;
 
-            // 2. 人脸检测：
+            // 2. 人脸检测与 5 关键点注视度估计：
             //    - 在 DIMMED / OFF 状态：每帧都跑，用于「看一眼立刻亮屏」
-            //    - 在 PRESENT 状态：取景页每 4 帧跑一次以最大化预览流畅度，表情页每 3 帧跑一次
-            bool run_face = (state != STATE_PRESENT) || (page == UI_PAGE_CAMERA && (loop_cnt % 4 == 0)) || (page != UI_PAGE_CAMERA && (loop_cnt % 3 == 0));
+            //    - 在说话期间（in_speech_now）：每帧都跑，精准捕捉“瞥一眼说话”
+            //    - 在 PRESENT 状态：取景页每 3 帧、表情页每 2 帧跑一次，兼顾流畅与捕捉 0.4s 瞥视
+            bool speaking_now = g_voice.in_speech_now();
+            bool run_face = (state != STATE_PRESENT) || speaking_now ||
+                            (page == UI_PAGE_CAMERA && (loop_cnt % 3 == 0)) ||
+                            (page != UI_PAGE_CAMERA && (loop_cnt % 2 == 0));
             if (run_face) {
                 dl::image::img_t img = {
                     .data = fb->buf,
@@ -535,6 +619,7 @@ extern "C" void app_main(void) {
                 };
                 auto &results = detector->run(img);
                 faces_found = (int)results.size();
+                last_faces_found = faces_found;
                 if (faces_found > 0) {
                     const dl::detect::result_t *best = nullptr;
                     for (const auto &r : results) {
@@ -546,14 +631,45 @@ extern "C" void app_main(void) {
                         best_box.x2 = best->box[2];
                         best_box.y2 = best->box[3];
                         best_box.score = best->score;
+                        if (best->keypoint.size() >= 10) {
+                            for (int k = 0; k < 10; ++k) best_box.kp[k] = best->keypoint[k];
+                            best_box.has_kp = true;
+                        }
+                        int area_pct = 0;
+                        int look_sc = compute_look_score(*best, fb->width, fb->height, area_pct);
+                        best_box.look_score = look_sc;
+                        last_look_now = look_sc;
+                        last_face_area = area_pct;
 
                         int cx = (best_box.x1 + best_box.x2) / 2;
                         int cy = (best_box.y1 + best_box.y2) / 2;
                         face_cx_norm = ((cx - (int)fb->width / 2) * 100) / ((int)fb->width / 2);
                         face_cy_norm = ((cy - (int)fb->height / 2) * 100) / ((int)fb->height / 2);
+                        last_best_box = best_box;
+                    }
+                } else {
+                    last_look_now = 0;
+                    last_face_area = 0;
+                    last_best_box = {};
+                }
+                glance_ring[glance_head] = { now_ms, last_look_now };
+                glance_head = (glance_head + 1) % 24;
+            } else {
+                faces_found = last_faces_found;
+                best_box = last_best_box;
+            }
+
+            // 计算过去 4 秒内的最高注视度（即便用户在开口前 1~3 秒短暂瞥了一眼也能记住）
+            int look_recent_peak = last_look_now;
+            for (int i = 0; i < 24; ++i) {
+                if (glance_ring[i].ts_ms > 0 && (now_ms - glance_ring[i].ts_ms) <= 4000) {
+                    if (glance_ring[i].score > look_recent_peak) {
+                        look_recent_peak = glance_ring[i].score;
                     }
                 }
             }
+            g_voice.update_gaze(last_look_now, look_recent_peak, last_faces_found, last_face_area);
+            g_link.set_attention_status(last_look_now, look_recent_peak, last_face_area);
         }
 
         // ============================================================
@@ -670,9 +786,12 @@ extern "C" void app_main(void) {
                 g_ui.render_pc_monitor(state, away_sec, g_link.conn_badge(), g_link.ip_string(), g_pc);
             } else {
                 bool welcome = (now_ms < welcome_until_ms);
+                const char *ui_badge = g_voice.client_connected() ? "PC OK" :
+                                       g_link.ble_connected()     ? "BLE"   :
+                                       g_link.wifi_connected()    ? "NO PC" : "WAIT";
                 g_ui.render_robot(state, away_sec, off_sec, welcome,
-                                  face_cx_norm, face_cy_norm, g_link.conn_badge(), g_pc,
-                                  (int)g_voice.ai_state());
+                                  face_cx_norm, face_cy_norm, ui_badge, g_pc,
+                                  (int)g_voice.ai_state(), last_look_now);
             }
         }
 

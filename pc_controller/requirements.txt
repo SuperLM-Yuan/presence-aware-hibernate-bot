@@ -6,6 +6,8 @@ bleak>=0.22
 edge-tts>=6.1
 miniaudio>=1.60
 faster-whisper>=1.0
+onnxruntime>=1.18
+pystray>=0.19
 numpy>=1.26
 huggingface_hub>=0.23
 

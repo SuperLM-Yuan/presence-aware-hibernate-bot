@@ -307,7 +307,8 @@ void DisplayUI::render_robot(PresenceState state,
                              int face_cy_norm,
                              const char *conn_badge,
                              const PcTelemetry &pc,
-                             int ai_state) {
+                             int ai_state,
+                             int look_score) {
     if (!ready_) return;
     frame_cnt_++;
 
@@ -335,7 +336,18 @@ void DisplayUI::render_robot(PresenceState state,
     int rx = 176 + gx;
     int ey = 110 + gy;
 
-    if (ai_state == 3) {
+    if (ai_state == 4) {
+        // AI CURIOUS ("嗯？是在问我吗？"): asymmetric tilted curious eyes + pulsing '?'
+        set_backlight(95);
+        int bob = (frame_cnt_ % 6 < 3) ? -3 : 3;
+        fill_round_rect(lx - 26, ey - 32 + bob, 52, 62, 16, amber);
+        fill_round_rect(rx - 24, ey - 20 - bob, 48, 44, 14, amber);
+        fill_circle(lx - 8, ey - 14 + bob, 6, white);
+        fill_circle(rx - 8, ey - 8 - bob, 5, white);
+        draw_text(196, 40 + bob, "?", amber, 3);
+        fill_circle(120, 158, 7, amber);
+        draw_text_center(178, "FOR ME?", amber, 2);
+    } else if (ai_state == 3) {
         // AI SPEAKING: bright cyan eyes + animated talking mouth bars
         set_backlight(95);
         fill_round_rect(64 - 26, 76, 52, 56, 16, cyan);
@@ -374,20 +386,28 @@ void DisplayUI::render_robot(PresenceState state,
         }
         draw_text_center(166, "WELCOME BACK!", green, 2);
     } else if (state == STATE_PRESENT) {
-        set_backlight(85);
+        bool eye_contact = (look_score >= 65);
+        set_backlight(eye_contact ? 92 : 85);
         bool blink = (frame_cnt_ % 28 == 0);
         if (blink) {
             fill_round_rect(lx - 28, ey - 5, 56, 10, 4, cyan);
             fill_round_rect(rx - 28, ey - 5, 56, 10, 4, cyan);
         } else {
-            fill_round_rect(lx - 26, ey - 32, 52, 64, 16, cyan);
-            fill_round_rect(rx - 26, ey - 32, 52, 64, 16, cyan);
-            // Cute eye shine dots
-            fill_circle(lx - 10, ey - 14, 6, white);
-            fill_circle(rx - 10, ey - 14, 6, white);
+            int eh = eye_contact ? 70 : 64;
+            int ey_top = ey - eh / 2;
+            uint16_t eye_col = eye_contact ? rgb565_be(72, 238, 255) : cyan;
+            fill_round_rect(lx - 26, ey_top, 52, eh, 16, eye_col);
+            fill_round_rect(rx - 26, ey_top, 52, eh, 16, eye_col);
+            // Cute eye shine dots (extra sparkle when making eye contact!)
+            fill_circle(lx - 10, ey - 14, eye_contact ? 7 : 6, white);
+            fill_circle(rx - 10, ey - 14, eye_contact ? 7 : 6, white);
+            if (eye_contact) {
+                fill_circle(lx + 10, ey + 10, 3, white);
+                fill_circle(rx + 10, ey + 10, 3, white);
+            }
         }
-        // Small cute mouth
-        fill_round_rect(108, 166, 24, 6, 3, rgb565_be(70, 170, 210));
+        // Small cute mouth (gentle attentive smile on eye contact)
+        fill_round_rect(108, 166, 24, eye_contact ? 8 : 6, 3, eye_contact ? green : rgb565_be(70, 170, 210));
     } else if (state == STATE_DIMMED) {
         set_backlight(45);
         // Sleepy half-closed amber eyes
@@ -502,14 +522,26 @@ void DisplayUI::render_camera_preview(const uint16_t *rgb565, int w, int h,
         int by1 = box->y1 - y_off;
         int bx2 = box->x2 - x_off;
         int by2 = box->y2 - y_off;
-        draw_rect(bx1, by1, bx2 - bx1, by2 - by1, 3, rgb565_be(40, 255, 120));
+        uint16_t box_col = (box->look_score >= 65) ? rgb565_be(56, 240, 255) : rgb565_be(40, 255, 120);
+        draw_rect(bx1, by1, bx2 - bx1, by2 - by1, 3, box_col);
+        if (box->has_kp) {
+            for (int k = 0; k < 5; ++k) {
+                int kx = box->kp[2 * k] - x_off;
+                int ky = box->kp[2 * k + 1] - y_off;
+                fill_circle(kx, ky, 3, rgb565_be(255, 220, 60));
+            }
+        }
     }
 
     // Top HUD (scale=1/2 fit cleanly inside 240px)
     fill_rect(0, 0, LCD_WIDTH, 24, rgb565_be(12, 16, 26));
     char hud[40];
-    const char *tag = has_face ? "FACE" : (body_present ? "SEAT" : "AWAY");
-    snprintf(hud, sizeof(hud), "%s O:%2d %ds", tag, occ_score, away_sec);
+    if (has_face && box) {
+        snprintf(hud, sizeof(hud), "LOOK:%2d%% O:%2d", box->look_score, occ_score);
+    } else {
+        const char *tag = body_present ? "SEAT" : "AWAY";
+        snprintf(hud, sizeof(hud), "%s O:%2d %ds", tag, occ_score, away_sec);
+    }
     uint16_t col = has_face ? rgb565_be(64, 235, 155) :
                    (body_present ? rgb565_be(56, 217, 255) : rgb565_be(255, 190, 60));
     draw_text_center(5, hud, col, 2);

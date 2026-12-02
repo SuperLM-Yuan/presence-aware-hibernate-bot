@@ -62,7 +62,13 @@ from ai_gateway import (
     asr_model_dir,
     asr_model_ready,
     download_asr_model,
+    find_same_subnet_local_ip,
     list_ollama_models,
+    list_real_ipv4_interfaces,
+)
+from voiceprint import (
+    download_voiceprint_model,
+    voiceprint_model_ready,
 )
 
 
@@ -125,6 +131,11 @@ def load_config():
         "ai_model": p["model"],
         "wake_words": "小智,你好小智,机器人",
         "free_talk": False,
+        "dialog_mode": "natural",
+        "vp_threshold": 0.48,
+        "vp_strict_owner": False,
+        "allow_clarify": True,
+        "gaze_boost": True,
         "tts_voice": "zh-CN-XiaoxiaoNeural",
         "tts_volume": 0.85,
         "asr_model": "base",
@@ -634,7 +645,8 @@ class TriLinkManager:
                 return
             ip = str(obj.get("ip") or "").strip()
             if ip and ip != "0.0.0.0" and self.on_presence:
-                self.on_presence(obj, ip)
+                # 注意 from_udp=False：蓝牙上报的 IP 不能直接当成“同局域网已通”，需等 UDP 验证！
+                self.on_presence(obj, ip, False)
             self.on_message(dev_id, obj, "BLE蓝牙")
 
     # ---------------- USB 有线串口 ----------------
@@ -749,7 +761,7 @@ class TriLinkManager:
                     except Exception:
                         continue
                     if self.on_presence:
-                        self.on_presence(obj, addr[0])
+                        self.on_presence(obj, addr[0], True)
                     with self._peer_lock:
                         dev_id = self.ip_to_dev_id.get(addr[0], "")
                     if dev_id:
@@ -771,13 +783,38 @@ class TriLinkManager:
         if not self.udp_sock:
             return
         payload = b'{"cmd":"discover"}\n'
+        # 1) 在每一块真实物理/热点 IPv4 网卡上定向广播（绕开 Clash/Meta TUN 198.18.0.1 劫持！）
+        ifaces = list_real_ipv4_interfaces()
+        for local_ip, _mask, bcast, _ifname in ifaces:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.bind((local_ip, 0))
+                s.sendto(payload, (bcast, UDP_PORT))
+                if bcast != "255.255.255.255":
+                    s.sendto(payload, ("255.255.255.255", UDP_PORT))
+                s.close()
+            except Exception:
+                pass
+        # 2) 默认路由兜底广播
         try:
             self.udp_sock.sendto(payload, ("255.255.255.255", UDP_PORT))
         except Exception:
             pass
+        # 3) 对历史已知 IP 做同子网单播探测（适配屏蔽广播的手机热点）
         with self._probe_lock:
             ips = list(self.probe_ips)
         for ip in ips:
+            bind_ip = find_same_subnet_local_ip(ip)
+            if bind_ip:
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s.bind((bind_ip, 0))
+                    s.sendto(payload, (ip, UDP_PORT))
+                    s.close()
+                    continue
+                except Exception:
+                    pass
             try:
                 self.udp_sock.sendto(payload, (ip, UDP_PORT))
             except Exception:
@@ -808,9 +845,11 @@ class TriLinkManager:
         asyncio.run_coroutine_threadsafe(_write(), self.ble_loop)
         return True
 
-    def send_json_to(self, dev_id: str, obj: dict, prefer_ble: bool = False) -> str:
+    def send_json_to(self, dev_id: str, obj: dict, prefer_ble: bool = False, ble_only: bool = False) -> str:
         """向指定设备发送 JSON，返回实际使用的通道名（'BLE'/'Wi-Fi'/'USB'），失败返回 ''。"""
         payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        if ble_only:
+            return "BLE" if (dev_id and self._send_ble_payload(dev_id, payload)) else ""
         with self._peer_lock:
             ip = self.wifi_peers.get(dev_id, "")
 
@@ -908,6 +947,172 @@ class TriLinkManager:
 
 
 # ============================================================
+# 手机语音助手风格：3 步主人声纹引导录入向导
+# ============================================================
+class VoiceprintEnrollDialog:
+    PROMPTS = [
+        "“小智，帮我看看今天天气怎么样？”",
+        "“待会儿记得提醒我休息一下眼睛。”",
+        "“现在几点了，帮我查一下明天的安排。”",
+    ]
+
+    def __init__(self, parent, engine_label: str, target_samples: int, append: bool,
+                 is_connected_fn, on_restart, on_close):
+        self.target = max(1, int(target_samples))
+        self.append = append
+        self.is_connected = is_connected_fn
+        self.on_restart = on_restart
+        self.on_close = on_close
+        self._done = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("主人声纹录入向导" if not append else "追加主人声纹样本")
+        self.win.geometry("500x370")
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", self._handle_close)
+
+        wrap = ttk.Frame(self.win, padding=16)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(
+            wrap,
+            text="🎙 主人声纹录入向导" if not append else "🎙 追加一条主人声纹样本",
+            font=("微软雅黑", 13, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            wrap,
+            text=f"当前引擎：{engine_label}  ·  对着机器人用平时自然的语气朗读或任意说话",
+            font=("微软雅黑", 8),
+            foreground="#64748b",
+        ).pack(anchor="w", pady=(2, 10))
+
+        # 步骤进度胶囊
+        step_row = ttk.Frame(wrap)
+        step_row.pack(fill="x", pady=(0, 12))
+        self.step_labels = []
+        for idx in range(self.target):
+            lbl = tk.Label(
+                step_row,
+                text=f"① 第 {idx + 1} 句",
+                font=("微软雅黑", 9, "bold"),
+                padx=12, pady=6,
+                relief="groove", bd=1,
+            )
+            lbl.pack(side="left", expand=True, fill="x", padx=4)
+            self.step_labels.append(lbl)
+
+        # 大号朗读提示卡
+        card = tk.Frame(wrap, bg="#eff6ff", highlightbackground="#93c5fd", highlightthickness=1, padx=14, pady=16)
+        card.pack(fill="x", pady=(0, 12))
+        self.lbl_step_hint = tk.Label(card, text="", bg="#eff6ff", fg="#1d4ed8", font=("微软雅黑", 9, "bold"))
+        self.lbl_step_hint.pack(anchor="w")
+        self.lbl_phrase = tk.Label(card, text="", bg="#eff6ff", fg="#0f172a", font=("微软雅黑", 13, "bold"), wraplength=430, justify="left")
+        self.lbl_phrase.pack(anchor="w", pady=(6, 0))
+
+        # 实时状态与听写回显
+        self.lbl_state = tk.Label(
+            wrap,
+            text="🎙 请对着机器人自然说出上面这句话（或任意 5~15 字句子）…",
+            font=("微软雅黑", 10, "bold"),
+            fg="#0369a1",
+            wraplength=460,
+            justify="left",
+        )
+        self.lbl_state.pack(anchor="w", pady=(2, 4))
+        self.lbl_heard = ttk.Label(wrap, text="等待语音输入…", font=("微软雅黑", 9), foreground="#64748b")
+        self.lbl_heard.pack(anchor="w")
+
+        # 底部按钮
+        btn_row = ttk.Frame(wrap)
+        btn_row.pack(fill="x", side="bottom", pady=(14, 0))
+        self.btn_retry = ttk.Button(btn_row, text="重新开始", command=self._handle_restart)
+        self.btn_retry.pack(side="left")
+        self.btn_close = ttk.Button(btn_row, text="取消录入", command=self._handle_close)
+        self.btn_close.pack(side="right")
+
+        self._render_step(0)
+        self._tick_conn()
+
+    def _render_step(self, collected: int):
+        nums = ("①", "②", "③", "④", "⑤")
+        for idx, lbl in enumerate(self.step_labels):
+            sym = nums[idx] if idx < len(nums) else f"{idx+1}."
+            if idx < collected:
+                lbl.config(text=f"✔ 第 {idx + 1} 句通过", bg="#dcfce7", fg="#15803d")
+            elif idx == collected and not self._done:
+                lbl.config(text=f"{sym} 第 {idx + 1} 句(进行中)", bg="#dbeafe", fg="#1d4ed8")
+            else:
+                lbl.config(text=f"{sym} 第 {idx + 1} 句", bg="#f1f5f9", fg="#64748b")
+
+        if self._done:
+            self.lbl_step_hint.config(text="🎉 全部录入完成！")
+            self.lbl_phrase.config(text="“太棒了，主人声纹录入完成！”")
+            self.btn_close.config(text="完成并关闭")
+        else:
+            p = self.PROMPTS[collected % len(self.PROMPTS)]
+            self.lbl_step_hint.config(text=f"请对着机器人说第 {collected + 1} / {self.target} 句（参考示例，也可自由发挥）：")
+            self.lbl_phrase.config(text=p)
+
+    def _tick_conn(self):
+        if not self.win.winfo_exists():
+            return
+        if not self._done and not self.is_connected():
+            self.lbl_state.config(
+                text="⚠ 语音通道暂时断开，请检查电脑和机器人是否在同一 Wi-Fi！",
+                fg="#dc2626",
+            )
+        self.win.after(1500, self._tick_conn)
+
+    def on_event(self, info: dict):
+        if not self.win.winfo_exists():
+            return
+        stage = info.get("stage", "")
+        collected = int(info.get("collected", 0))
+        if stage == "recording":
+            self.lbl_state.config(text=f"🎙 正在收音（{info.get('detail', '')}）… 说完请停顿 1 秒", fg="#059669")
+            return
+        if stage == "analyzing":
+            self.lbl_state.config(text=f"⏳ 已收到语音（{info.get('detail', '')}），正在提取声纹…", fg="#7c3aed")
+            return
+        if info.get("accepted") is False or stage == "rejected":
+            self.lbl_state.config(text=f"⚠ {info.get('reason', '未采纳，请再说一遍')}", fg="#d97706")
+            return
+        if info.get("accepted"):
+            heard = info.get("text") or ""
+            sec = float(info.get("speech_sec", 0.0))
+            if info.get("done"):
+                self._done = True
+                self._render_step(self.target)
+                self.lbl_state.config(
+                    text=f"✅ 声纹库已保存（共 {info.get('total', self.target)} 条样本），现在关闭唤醒词也只认你啦！",
+                    fg="#15803d",
+                )
+                self.lbl_heard.config(text=f"最后一句识别：{heard} ({sec:.1f}s)")
+            else:
+                self._render_step(collected)
+                rem = self.target - collected
+                say = "很好！最后再说一句。" if rem == 1 else "很好！请接着说下一句。"
+                self.lbl_state.config(text=f"✅ 第 {collected} 句通过！机器人已说：“{say}”", fg="#15803d")
+                self.lbl_heard.config(text=f"刚才听到：{heard} ({sec:.1f}s)")
+
+    def _handle_restart(self):
+        self._done = False
+        self.on_restart()
+        self._render_step(0)
+        self.lbl_state.config(text="🎙 已重置，请对着机器人自然说第 1 句话…", fg="#0369a1")
+        self.lbl_heard.config(text="等待语音输入…")
+        self.btn_close.config(text="取消录入")
+
+    def _handle_close(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        self.on_close()
+
+
+# ============================================================
 # 主界面（双标签页：控屏连接 + AI语音识物）+ 系统托盘驻留
 # ============================================================
 class DeskBotApp:
@@ -942,6 +1147,16 @@ class DeskBotApp:
         self.ai_model_var = tk.StringVar(value=self.cfg.get("ai_model", "qwen2.5vl:7b"))
         self.wake_words_var = tk.StringVar(value=self.cfg.get("wake_words", "小智,你好小智,机器人"))
         self.free_talk_var = tk.BooleanVar(value=bool(self.cfg.get("free_talk", False)))
+        init_mode = str(self.cfg.get("dialog_mode") or ("free_talk" if self.cfg.get("free_talk") else "natural"))
+        if init_mode not in ("natural", "wake_word", "free_talk"):
+            init_mode = "natural"
+        self.dialog_mode_var = tk.StringVar(value=init_mode)
+        self.vp_threshold_var = tk.DoubleVar(value=float(self.cfg.get("vp_threshold", 0.48)))
+        self.vp_strict_owner_var = tk.BooleanVar(value=bool(self.cfg.get("vp_strict_owner", False)))
+        self.allow_clarify_var = tk.BooleanVar(value=bool(self.cfg.get("allow_clarify", True)))
+        self.gaze_boost_var = tk.BooleanVar(value=bool(self.cfg.get("gaze_boost", True)))
+        self._last_live_gaze = (-1, -1)  # (look_now, look_peak)
+        self._last_att_info = {}
         self.tts_voice_label_var = tk.StringVar(value=self._voice_id_to_label(self.cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")))
         self.asr_model_var = tk.StringVar(value=self.cfg.get("asr_model", "base"))
         self.manual_input_var = tk.StringVar(value="")
@@ -957,6 +1172,8 @@ class DeskBotApp:
             on_status=self.on_ai_status,
             on_chat=self.on_ai_chat,
             on_snapshot=self.on_ai_snapshot,
+            on_attention=self.on_ai_attention,
+            on_voice_ready=self.on_ai_voice_ready,
         )
 
         self.devices = {}
@@ -967,6 +1184,11 @@ class DeskBotApp:
         self.primary_id = str(self.cfg.get("active_id") or "")
         self.pending_ble_switch_id = ""   # 单连接模式下：正在用蓝牙配网等待切入 Wi-Fi 的新机器人
         self._presence_map = {}           # dev_id -> (event, timestamp)
+        self._manual_disconnected_ids = set()  # 用户本轮手动点过“断开”的设备
+        self._manual_keep_ble_ids = set()      # 用户手动点开想常驻蓝牙的设备
+        self._auto_ble_try_t = {}         # dev_id -> 上次自动重连蓝牙时间戳（防刷屏）
+        self._pending_wifi_push = None    # {"did": str, "ssid": str, "pwd": str, "ts": float}
+        self._vp_wizard = None            # 3 步语音录入向导弹窗引用
 
         for item in self.cfg.get("devices") or []:
             if isinstance(item, dict) and item.get("id"):
@@ -978,6 +1200,7 @@ class DeskBotApp:
                     "note": str(item.get("note") or ""),
                     "ver": str(item.get("ver") or ""),
                     "ble_address": str(item.get("ble_address") or ""),
+                    "paired": bool(item.get("paired", bool(item.get("ip")))),
                     "wifi_last_seen": 0.0,
                     "ble_last_seen": 0.0,
                 }
@@ -1039,13 +1262,23 @@ class DeskBotApp:
     def _refresh_ai_cfg_cache(self):
         self._tray_paused = bool(self.paused_var.get())
         self._tray_autostart = bool(self.autostart_var.get())
+        dmode = self.dialog_mode_var.get()
+        try:
+            vp_thr = float(self.vp_threshold_var.get())
+        except Exception:
+            vp_thr = 0.48
         self._ai_cfg_cache = {
             "ai_enabled": bool(self.ai_enabled_var.get()),
             "ai_base_url": self.ai_base_url_var.get().strip(),
             "ai_api_key": self.ai_api_key_var.get().strip(),
             "ai_model": self.ai_model_var.get().strip(),
             "wake_words": self.wake_words_var.get().strip(),
-            "free_talk": bool(self.free_talk_var.get()),
+            "free_talk": (dmode == "free_talk"),
+            "dialog_mode": dmode,
+            "vp_threshold": vp_thr,
+            "vp_strict_owner": bool(self.vp_strict_owner_var.get()),
+            "allow_clarify": bool(self.allow_clarify_var.get()),
+            "gaze_boost": bool(self.gaze_boost_var.get()),
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "tts_volume": float(self.cfg.get("tts_volume", 0.85)),
             "asr_model": self.asr_model_var.get().strip() or "base",
@@ -1227,8 +1460,58 @@ class DeskBotApp:
         row_sw = ttk.Frame(frm_st)
         row_sw.pack(fill="x", pady=(6, 0))
         ttk.Checkbutton(row_sw, text="启用 AI 语音对话网关", variable=self.ai_enabled_var, command=self._persist_cfg).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(row_sw, text="免唤醒直聊（看视频时请勿勾选，平时喊“小智”唤醒）", variable=self.free_talk_var, command=self._persist_cfg).pack(side="left")
         ttk.Button(row_sw, text="清空记忆", command=self.ai.clear_history).pack(side="right")
+
+        row_dm = ttk.Frame(frm_st)
+        row_dm.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_dm, text="触发模式:").pack(side="left")
+        ttk.Radiobutton(
+            row_dm, text="自然感知免唤醒（声纹+眼神+语境，推荐）",
+            variable=self.dialog_mode_var, value="natural", command=self._on_dialog_mode_change
+        ).pack(side="left", padx=(6, 10))
+        ttk.Radiobutton(
+            row_dm, text="唤醒词模式",
+            variable=self.dialog_mode_var, value="wake_word", command=self._on_dialog_mode_change
+        ).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(
+            row_dm, text="全免唤醒直聊",
+            variable=self.dialog_mode_var, value="free_talk", command=self._on_dialog_mode_change
+        ).pack(side="left")
+
+        # 1b. v1.0.2 声纹识别与眼神注视感知
+        frm_vp = ttk.LabelFrame(parent, text="声纹识别 · 眼神瞥视 · 自然对话感知 (v1.0.2)", padding=7)
+        frm_vp.pack(fill="x", **pad)
+
+        vp_r1 = ttk.Frame(frm_vp)
+        vp_r1.pack(fill="x", pady=(0, 4))
+        self.lbl_vp_status = ttk.Label(vp_r1, text="", font=("微软雅黑", 9, "bold"), foreground="#1d4ed8")
+        self.lbl_vp_status.pack(side="left")
+
+        vp_btns = ttk.Frame(frm_vp)
+        vp_btns.pack(fill="x", pady=(0, 4))
+        self.btn_vp_enroll = ttk.Button(vp_btns, text="🎙 录入主人声纹(向导)", command=self._toggle_vp_enroll)
+        self.btn_vp_enroll.pack(side="left", padx=(0, 6))
+        ttk.Button(vp_btns, text="➕ 追加1句", command=self._append_vp_sample).pack(side="left", padx=(0, 6))
+        ttk.Button(vp_btns, text="清空声纹", command=self._clear_vp_profile).pack(side="left", padx=(0, 6))
+        self.btn_vp_dl = ttk.Button(vp_btns, text="下载CAM++模型", command=self._download_vp_model)
+        self.btn_vp_dl.pack(side="left")
+
+        vp_r2 = ttk.Frame(frm_vp)
+        vp_r2.pack(fill="x", pady=2)
+        ttk.Checkbutton(vp_r2, text="仅响应主人声纹（严防旁人/视频）", variable=self.vp_strict_owner_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(vp_r2, text="眼神/瞥视感知", variable=self.gaze_boost_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(vp_r2, text="拿不准时反问(\"问我吗?\")", variable=self.allow_clarify_var, command=self._persist_cfg).pack(side="left", padx=(0, 10))
+        ttk.Label(vp_r2, text="声纹阈值:").pack(side="left")
+        ttk.Spinbox(vp_r2, from_=0.30, to=0.75, increment=0.02, textvariable=self.vp_threshold_var, width=5, command=self._persist_cfg).pack(side="left", padx=3)
+
+        self.lbl_att_live = ttk.Label(
+            frm_vp,
+            text="实时感知：等待机器人注视与语音数据（关闭唤醒词也可安静待命，瞥一眼或直接问它就会回应）",
+            font=("微软雅黑", 8),
+            foreground="#475569",
+        )
+        self.lbl_att_live.pack(anchor="w", pady=(3, 0))
+        self._refresh_vp_ui()
 
         # 2. 模型与语音配置
         frm_m = ttk.LabelFrame(parent, text="大模型后端配置（支持本地 Ollama / 免费云端视觉 API 一键切换）", padding=8)
@@ -1472,6 +1755,171 @@ class DeskBotApp:
     def on_ai_status(self, text, color):
         self.root.after(0, lambda: self.lbl_ai_status.config(text=text, foreground=color))
 
+    def _on_dialog_mode_change(self):
+        m = self.dialog_mode_var.get()
+        self.free_talk_var.set(m == "free_talk")
+        self._persist_cfg()
+        labels = {
+            "natural": "自然感知免唤醒（声纹 + 眼神 + 语境 + 不确定反问）",
+            "wake_word": "唤醒词模式",
+            "free_talk": "全免唤醒直聊",
+        }
+        self.log(f"[AI模式] 已切换为：{labels.get(m, m)}")
+
+    def _refresh_vp_ui(self):
+        if not hasattr(self, "lbl_vp_status"):
+            return
+        vp = self.ai.voiceprint
+        eng = vp.engine_label()
+        cnt = vp.sample_count()
+        if vp.is_enrolling():
+            self.lbl_vp_status.config(
+                text=f"🔴 正在录入主人声纹… 请对着机器人自然说完整句子（已录 {cnt} 条）",
+                foreground="#dc2626",
+            )
+            self.btn_vp_enroll.config(text="⏹ 取消录入")
+        else:
+            if cnt > 0:
+                self.lbl_vp_status.config(
+                    text=f"声纹引擎：{eng}  |  主人声纹：已录入 ({cnt} 条样本)",
+                    foreground="#047857",
+                )
+            else:
+                self.lbl_vp_status.config(
+                    text=f"声纹引擎：{eng}  |  主人声纹：尚未录入（点右侧按钮 10 秒录入）",
+                    foreground="#b45309",
+                )
+            self.btn_vp_enroll.config(text="🎙 录入主人声纹(3句)")
+        if voiceprint_model_ready():
+            self.btn_vp_dl.config(text="✅ CAM++已就绪", state="disabled")
+        else:
+            self.btn_vp_dl.config(text="⬇ 下载CAM++(27MB)", state="normal")
+
+    def _on_vp_enroll_update(self, info: dict):
+        self.root.after(0, self._refresh_vp_ui)
+        wiz = self._vp_wizard
+        if wiz is not None:
+            self.root.after(0, lambda i=dict(info), w=wiz: w.on_event(i))
+        if info.get("done"):
+            self.root.after(0, lambda: self.lbl_att_live.config(
+                text=f"主人声纹录入完成（共 {info.get('total', 0)} 条样本），现在关闭唤醒词也可以只认你啦！",
+                foreground="#047857",
+            ))
+
+    def _open_vp_wizard(self, target_samples: int = 3, append: bool = False):
+        if self._vp_wizard is not None:
+            try:
+                if self._vp_wizard.win.winfo_exists():
+                    self._vp_wizard.win.lift()
+                    self._vp_wizard.win.focus_force()
+                    return
+            except Exception:
+                self._vp_wizard = None
+        if not self.ai.connected:
+            my_ips = ", ".join(ip for ip, *_ in list_real_ipv4_interfaces()) or "无局域网IP"
+            messagebox.showwarning(
+                "语音通道尚未真正连通",
+                "请先确认电脑与机器人连在【同一个 Wi-Fi / 热点】下，"
+                "并且上方语音通道变为绿色“语音+视觉通道已就绪”后再开始录入声纹。\n\n"
+                f"当前电脑真实局域网 IP：{my_ips}\n"
+                "提示：若开启了 Clash / Meta 代理的 TUN 模式，请关闭 TUN 或在代理里放行局域网网段。",
+            )
+            return
+        self.ai.voiceprint.begin_enrollment(
+            target_samples=target_samples, append=append, on_update=self._on_vp_enroll_update
+        )
+        self._refresh_vp_ui()
+        self._vp_wizard = VoiceprintEnrollDialog(
+            self.root,
+            engine_label=self.ai.voiceprint.engine_label(),
+            target_samples=target_samples,
+            append=append,
+            is_connected_fn=lambda: self.ai.connected,
+            on_restart=lambda: self._restart_vp_wizard(target_samples, append),
+            on_close=self._close_vp_wizard,
+        )
+
+    def _restart_vp_wizard(self, target_samples: int, append: bool):
+        self.ai.voiceprint.begin_enrollment(
+            target_samples=target_samples, append=append, on_update=self._on_vp_enroll_update
+        )
+        self._refresh_vp_ui()
+
+    def _close_vp_wizard(self):
+        if self.ai.voiceprint.is_enrolling():
+            self.ai.voiceprint.cancel_enrollment()
+        self._vp_wizard = None
+        self._refresh_vp_ui()
+
+    def _toggle_vp_enroll(self):
+        vp = self.ai.voiceprint
+        if vp.is_enrolling():
+            if self._vp_wizard is not None:
+                try:
+                    self._vp_wizard.win.destroy()
+                except Exception:
+                    pass
+                self._vp_wizard = None
+            vp.cancel_enrollment()
+            self._refresh_vp_ui()
+            self.log("[声纹] 已取消主人声纹录入")
+            return
+        self._open_vp_wizard(target_samples=3, append=False)
+
+    def _append_vp_sample(self):
+        self._open_vp_wizard(target_samples=1, append=True)
+
+    def _clear_vp_profile(self):
+        if self.ai.voiceprint.sample_count() == 0:
+            return
+        if messagebox.askyesno("清空声纹", "确定要清空已录入的主人声纹吗？"):
+            self.ai.voiceprint.clear_profile()
+            self._refresh_vp_ui()
+
+    def _download_vp_model(self):
+        if voiceprint_model_ready():
+            self._refresh_vp_ui()
+            return
+        self.btn_vp_dl.config(text="下载中...", state="disabled")
+
+        def _work():
+            try:
+                download_voiceprint_model(on_log=self.log)
+                self.ai.voiceprint.ensure_model_loaded()
+                self.root.after(0, self._refresh_vp_ui)
+            except Exception as e:
+                self.log(f"[声纹] 下载 CAM++ 模型失败: {e}")
+                self.root.after(0, self._refresh_vp_ui)
+
+        self._run_async(_work)
+
+    def _update_att_live_label(self):
+        if not hasattr(self, "lbl_att_live"):
+            return
+        look_now, look_pk = self._last_live_gaze
+        if look_now >= 0:
+            g_tag = "正眼看你!" if look_now >= 70 else ("瞥视中" if look_now >= 45 else "未看机器人")
+            g_str = f"实时注视: {look_now}%({g_tag}, 4s峰值{look_pk}%)"
+        else:
+            g_str = "实时注视: 待板端上报(需刷入v1.0.2固件)"
+
+        info = self._last_att_info
+        if info:
+            vp_v = info.get("vp_verdict", "UNENROLLED")
+            vp_s = float(info.get("vp_score", 0.0))
+            vp_map = {"OWNER": "主人", "UNCERTAIN": "模糊", "OTHER": "非主人", "UNENROLLED": "未录", "TOO_SHORT": "过短"}
+            vp_str = f"声纹: {vp_map.get(vp_v, vp_v)}" + (f"({vp_s:.2f})" if info.get("vp_enrolled") else "")
+            dec_str = f"最近判定: {info.get('decision', '-')} ({info.get('reason', '')[:32]})"
+            txt = f"{g_str}  |  {vp_str}  |  {dec_str}"
+        else:
+            txt = f"{g_str}  |  声纹: {'已录入' if self.ai.voiceprint.is_enrolled() else '未录入'}"
+        col = "#047857" if look_now >= 65 else "#475569"
+        self.lbl_att_live.config(text=txt, foreground=col)
+
+    def on_ai_attention(self, info: dict):
+        self._last_att_info = dict(info)
+        self.root.after(0, self._update_att_live_label)
+
     def on_ai_chat(self, role, text):
         ts = time.strftime("%H:%M:%S")
         self.chat_q.put((role, ts, text))
@@ -1583,7 +2031,12 @@ class DeskBotApp:
             "ai_api_key": self.ai_api_key_var.get().strip(),
             "ai_model": self.ai_model_var.get().strip(),
             "wake_words": self.wake_words_var.get().strip(),
-            "free_talk": bool(self.free_talk_var.get()),
+            "free_talk": (self.dialog_mode_var.get() == "free_talk"),
+            "dialog_mode": self.dialog_mode_var.get(),
+            "vp_threshold": float(self._ai_cfg_cache.get("vp_threshold", 0.48)),
+            "vp_strict_owner": bool(self.vp_strict_owner_var.get()),
+            "allow_clarify": bool(self.allow_clarify_var.get()),
+            "gaze_boost": bool(self.gaze_boost_var.get()),
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "asr_model": self.asr_model_var.get().strip() or "base",
         })
@@ -1649,6 +2102,7 @@ class DeskBotApp:
                     "note": rec.get("note") or "",
                     "ver": rec.get("ver") or "",
                     "ble_address": rec.get("ble_address") or "",
+                    "paired": bool(rec.get("paired", False)),
                 }
                 for rec in self.devices.values()
             ]
@@ -1667,21 +2121,70 @@ class DeskBotApp:
         self._sync_probe_ips()
 
     def _apply_wifi_connections(self):
-        """把当前 wifi_connected_ids 同步给 UDP 监听和 AI 语音网关（支持 1 台或多台同时工作）。"""
+        """把当前真正同局域网在线的 wifi_connected_ids 同步给 UDP 监听和 AI 语音网关。
+        关键：绝不对“与电脑不在同一网段”的历史 IP 瞎拨 TCP 19528（防止触发代理 TUN 假连接刷屏）。"""
+        now = time.time()
         peers = {}
         ai_targets = {}
         primary_ip = ""
+        mismatch_hints = []
         with self._dev_lock:
             for did in list(self.wifi_connected_ids):
                 rec = self.devices.get(did)
-                if rec and rec.get("ip"):
-                    peers[did] = rec["ip"]
-                    ai_targets[rec["ip"]] = rec.get("name") or rec["ip"]
+                if not rec or not rec.get("ip"):
+                    continue
+                ip = rec["ip"]
+                w_last = float(rec.get("wifi_last_seen") or 0.0)
+                wifi_fresh = w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
+                same_net = bool(find_same_subnet_local_ip(ip))
+                # 只要历史有 IP 就加入 UDP peer 接收列表；但 TCP 19528 语音通道仅在同网段或真实 UDP 在线时才拨号！
+                peers[did] = ip
+                if wifi_fresh or same_net:
+                    ai_targets[ip] = rec.get("name") or ip
                     if did == self.primary_id:
-                        primary_ip = rec["ip"]
+                        primary_ip = ip
+                else:
+                    ssid_s = rec.get("ssid") or "其他网络"
+                    mismatch_hints.append(f"{rec.get('name') or did} 连在 {ssid_s}({ip})")
         self.link.set_wifi_peers(peers)
+        if not ai_targets and mismatch_hints:
+            my_ips = ", ".join(ip for ip, *_ in list_real_ipv4_interfaces()) or "无局域网IP"
+            self.ai.set_idle_hint(
+                f"等待同 Wi-Fi：{', '.join(mismatch_hints)}，电脑当前为 {my_ips}（请在首页通过蓝牙推送同一 Wi-Fi）"
+            )
+        else:
+            self.ai.set_idle_hint("")
         self.ai.set_targets(ai_targets, primary_ip=primary_ip)
         self._update_top_conn_status()
+
+    def on_ai_voice_ready(self, ip: str, ok: bool):
+        """真实 TCP 19528 握手成功（收到板端 PKT_PONG）后，若蓝牙仍在连且无待推送任务，自动断开蓝牙保底通道。"""
+        if not ok or not ip:
+            return
+
+        def _maybe_release_ble():
+            time.sleep(2.5)
+            if ip not in self.ai.connected_ips():
+                return
+            did_found = ""
+            name_found = ""
+            with self._dev_lock:
+                for did, rec in self.devices.items():
+                    if rec.get("ip") == ip:
+                        did_found = did
+                        name_found = rec.get("name") or did
+                        break
+            if not did_found:
+                return
+            if self._pending_wifi_push and self._pending_wifi_push.get("did") == did_found:
+                return
+            if did_found in self._manual_keep_ble_ids:
+                return
+            if self.link.is_ble_connected(did_found):
+                self.log(f"[连接] {name_found} 已确认同 Wi-Fi 与语音通道稳定，自动断开蓝牙保底（断网或推送新 Wi-Fi 时会自动重连蓝牙）")
+                self.link.disconnect_ble(did_found)
+
+        threading.Thread(target=_maybe_release_ble, daemon=True).start()
 
     def _on_conn_mode_change(self):
         mode = self.conn_mode_var.get()
@@ -1702,29 +2205,16 @@ class DeskBotApp:
         self._refresh_device_list()
 
     def _resolve_wifi_push_target(self):
-        """决定「推送 Wi-Fi」的目标机器人：(dev_id, rec_dict, channel_hint)"""
+        """决定「推送 Wi-Fi」的目标机器人：(dev_id, rec_dict, channel_hint)。
+        铁律：推送 Wi-Fi 永远走蓝牙保底（若当前没连蓝牙则先自动连蓝牙再断旧 Wi-Fi 推送），绝不盲发 UDP！"""
         sel = self._selected_device_id()
         ble_ids = self.link.connected_ble_ids()
         with self._dev_lock:
-            # 1) 优先列表当前选中项
-            if sel and sel in self.devices:
-                rec = dict(self.devices[sel])
-                if sel in ble_ids:
-                    return sel, rec, "蓝牙"
-                if sel in self.wifi_connected_ids and rec.get("ip"):
-                    return sel, rec, "Wi-Fi"
-                if rec.get("ble_address"):
-                    return sel, rec, "临时蓝牙"
-            # 2) 其次当前已连蓝牙的机器人（通常正在配网）
-            for did in ble_ids:
-                if did in self.devices:
-                    return did, dict(self.devices[did]), "蓝牙"
-            # 3) 其次主 Wi-Fi 机器人
-            if self.primary_id and self.primary_id in self.devices and self.primary_id in self.wifi_connected_ids:
-                return self.primary_id, dict(self.devices[self.primary_id]), "Wi-Fi"
-            for did in self.wifi_connected_ids:
-                if did in self.devices:
-                    return did, dict(self.devices[did]), "Wi-Fi"
+            for cand in [sel, *ble_ids, self.primary_id, *self.wifi_connected_ids]:
+                if cand and cand in self.devices:
+                    rec = dict(self.devices[cand])
+                    ch = "蓝牙直推" if cand in ble_ids else ("先连蓝牙再推" if rec.get("ble_address") else "搜蓝牙再推")
+                    return cand, rec, ch
         return "", {}, "自动搜蓝牙"
 
     def _update_wifi_target_label(self):
@@ -1737,10 +2227,30 @@ class DeskBotApp:
             txt = "目标: 自动搜附近蓝牙"
         self.lbl_wifi_target.config(text=txt)
 
+    def _maybe_auto_ble(self, dev_id: str, rec: dict, reason: str = ""):
+        """已配对过的已知设备（paired=True）在无同网 Wi-Fi 或断网时自动接上蓝牙保底；
+        首次开箱未配对过的新设备留给用户手动选。"""
+        ble_addr = (rec.get("ble_address") or "").strip()
+        if not ble_addr:
+            return
+        if not rec.get("paired", False):
+            return
+        if self.link.is_ble_connected(dev_id):
+            return
+        now = time.time()
+        if now - float(self._auto_ble_try_t.get(dev_id, 0.0)) < 20.0:
+            return
+        self._auto_ble_try_t[dev_id] = now
+        name = rec.get("name") or dev_id
+        if reason:
+            self.log(f"[自动蓝牙] {name} {reason}，自动连接蓝牙保底通道…")
+        self.link.connect_ble(dev_id, ble_addr, name)
+
     def _refresh_device_list(self):
         now = time.time()
         ble_conns = self.link.connected_ble_ids()
         lost_ips = []
+        auto_ble_list = []
         with self._dev_lock:
             rows = []
             for rec in self.devices.values():
@@ -1753,23 +2263,36 @@ class DeskBotApp:
 
                 if is_wifi_conn and not wifi_fresh and w_last > 0:
                     lost_ips.append(rec["ip"])
+                    if ble_fresh and not is_ble_conn and did not in self._manual_disconnected_ids:
+                        auto_ble_list.append((did, dict(rec), "Wi-Fi 已断开"))
 
+                same_net = bool(rec.get("ip")) and bool(find_same_subnet_local_ip(rec["ip"]))
                 if is_ble_conn and is_wifi_conn:
-                    state = "已连接蓝牙+Wi-Fi" if wifi_fresh else "已连接蓝牙 (Wi-Fi已断开)"
+                    if wifi_fresh:
+                        state = "已连接蓝牙+Wi-Fi"
+                    elif rec.get("ssid") and not same_net:
+                        state = "已连接蓝牙 (与电脑不同Wi-Fi)"
+                    else:
+                        state = "已连接蓝牙 (Wi-Fi已断开)"
                 elif is_wifi_conn:
-                    state = "已连接Wi-Fi" if wifi_fresh else "Wi-Fi已断开(等待重连)"
+                    if wifi_fresh:
+                        state = "已连接Wi-Fi"
+                    elif rec.get("ssid") and not same_net:
+                        state = "不在同一Wi-Fi(需同网)"
+                    else:
+                        state = "Wi-Fi已断开(等待重连)"
                 elif is_ble_conn:
-                    state = "已连接蓝牙"
+                    state = "已连接蓝牙" + (" (不同Wi-Fi)" if (rec.get("ssid") and not same_net) else "")
                 elif wifi_fresh and ble_fresh:
                     state = "在线(Wi-Fi+蓝牙)"
                 elif wifi_fresh:
                     state = "在线(Wi-Fi)"
                 elif ble_fresh:
-                    state = "附近(蓝牙)"
+                    state = "附近(蓝牙)" if rec.get("paired", False) else "附近(蓝牙·首次配网)"
                 else:
                     state = "离线"
 
-                ssid_txt = (rec.get("ssid") or "-") if wifi_fresh else (f"{rec.get('ssid')}(断)" if rec.get("ssid") else "-")
+                ssid_txt = (rec.get("ssid") or "-") if wifi_fresh else (f"{rec.get('ssid')}(未同网)" if (rec.get("ssid") and not same_net) else (f"{rec.get('ssid')}(断)" if rec.get("ssid") else "-"))
                 ip_s = rec.get("ip") or ""
                 ble_s = rec.get("ble_address") or ""
                 if ip_s and ble_s:
@@ -1786,6 +2309,8 @@ class DeskBotApp:
 
         for lip in lost_ips:
             self.ai.notify_wifi_lost(lip)
+        for did, rec, rsn in auto_ble_list:
+            self._maybe_auto_ble(did, rec, rsn)
 
         rows.sort(key=lambda r: (r[0], r[2]))
         sig = tuple((r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows)
@@ -1804,9 +2329,10 @@ class DeskBotApp:
     def _update_top_conn_status(self):
         now = time.time()
         ble_conns = self.link.connected_ble_ids()
-        parts = []
+        wifi_parts = []
+        ble_parts = []
         if self.link.usb_connected:
-            parts.append(f"USB({self.link.usb_port_name})")
+            wifi_parts.append(f"USB({self.link.usb_port_name})")
         with self._dev_lock:
             all_ids = sorted(self.wifi_connected_ids | ble_conns)
             for did in all_ids:
@@ -1820,11 +2346,16 @@ class DeskBotApp:
                 ssid_s = rec.get("ssid") or ""
                 wf_tag = f"Wi-Fi:{ssid_s} · {rec['ip']}" if ssid_s else f"Wi-Fi {rec['ip']}"
                 if w_ok and b_ok:
-                    parts.append(f"{name}[蓝牙+{wf_tag}]")
+                    wifi_parts.append(f"{name}[蓝牙+{wf_tag}]")
                 elif w_ok:
-                    parts.append(f"{name}[{wf_tag}]")
+                    wifi_parts.append(f"{name}[{wf_tag}]")
                 elif b_ok:
-                    parts.append(f"{name}[蓝牙]")
+                    if ssid_s and rec.get("ip") and not find_same_subnet_local_ip(rec["ip"]):
+                        ble_parts.append(f"{name}(机器人在 {ssid_s}，与电脑不同网)")
+                    elif ssid_s:
+                        ble_parts.append(f"{name}(正在连 {ssid_s} 或待同网)")
+                    else:
+                        ble_parts.append(f"{name}(未连Wi-Fi，可直接推送)")
             waiting_wifi = [
                 self.devices[did].get("name") or did
                 for did in self.wifi_connected_ids
@@ -1833,14 +2364,17 @@ class DeskBotApp:
                      or (now - float(self.devices[did].get("wifi_last_seen") or 0)) > DEVICE_ONLINE_SEC)
             ]
 
-        if parts:
-            text = "已连接: " + "  |  ".join(parts)
+        if wifi_parts:
+            text = "已连接: " + "  |  ".join(wifi_parts + ([f"蓝牙保底:{', '.join(ble_parts)}"] if ble_parts else []))
             color, conn = "green", True
+        elif ble_parts:
+            text = "蓝牙保底已连: " + "  |  ".join(ble_parts)
+            color, conn = "#2563eb", True
         elif waiting_wifi:
-            text = f"Wi-Fi 已断开: {', '.join(waiting_wifi)}（设备关机/热点关闭，等待重新上线...）"
+            text = f"等待连接: {', '.join(waiting_wifi)}（正在自动搜索同网 Wi-Fi 与蓝牙保底通道…）"
             color, conn = "#d97706", False
         else:
-            text = "尚未连接机器人 — 打开机器人电源后，会自动出现在下方列表（支持蓝牙/Wi-Fi）"
+            text = "尚未连接机器人 — 首次使用请先在下方列表选中蓝牙连接配网"
             color, conn = "gray", False
 
         self.is_connected = conn
@@ -1849,22 +2383,33 @@ class DeskBotApp:
         self._last_link_key = (text, color)
         self.root.after(0, lambda: self.lbl_conn.config(text=text, foreground=color))
         if not conn and waiting_wifi:
-            self.root.after(0, lambda: self.lbl_face.config(text="感知状态：Wi-Fi 连接已断开，等待机器人重新连入同一网络..."))
-        self._update_tray_visual((56, 217, 255) if conn else (130, 145, 165), f"{APP_NAME} - {text}")
+            self.root.after(0, lambda: self.lbl_face.config(text="感知状态：未检测到同网 Wi-Fi 或蓝牙连接，请确认机器人已开机..."))
+        self._update_tray_visual((56, 217, 255) if wifi_parts else ((96, 165, 250) if ble_parts else (130, 145, 165)), f"{APP_NAME} - {text}")
 
     def on_ble_state_changed(self, dev_id, connected):
+        pending_ready = False
         if connected:
             with self._dev_lock:
                 if dev_id in self.devices:
                     self.devices[dev_id]["ble_last_seen"] = time.time()
+                    self.devices[dev_id]["paired"] = True
+            p = self._pending_wifi_push
+            if p and (p.get("did") == dev_id or not p.get("did")) and (time.time() - float(p.get("ts", 0)) <= 45.0):
+                p["did"] = dev_id
+                pending_ready = True
+            self.root.after(0, self._save_devices)
         self._dev_sig = None
         self.root.after(0, self._refresh_device_list)
+        if pending_ready:
+            self.root.after(150, lambda d=dev_id: self._execute_ble_wifi_push(d))
 
     def on_ble_seen(self, name, address):
         dev_id = deskbot_key(name, "ble:" + address.replace(":", ""))
         now = time.time()
         log_line = None
         should_save = False
+        auto_ble_rec = None
+        auto_ble_reason = ""
         with self._dev_lock:
             rec = self.devices.get(dev_id)
             was_seen = bool(rec) and (now - float(rec.get("ble_last_seen") or 0)) <= 20.0
@@ -1873,9 +2418,11 @@ class DeskBotApp:
                     "id": dev_id,
                     "name": name,
                     "ip": "",
+                    "ssid": "",
                     "note": "",
                     "ver": "",
                     "ble_address": address,
+                    "paired": False,
                     "wifi_last_seen": 0.0,
                     "ble_last_seen": 0.0,
                 }
@@ -1890,13 +2437,31 @@ class DeskBotApp:
             rec["ble_last_seen"] = now
             if not was_seen:
                 log_line = f"[BLE] 附近发现蓝牙机器人: {name} ({address})"
+
+            # 1) 若正在等待配网推送的目标刚被扫到 -> 立即连蓝牙执行推送
+            p = self._pending_wifi_push
+            if p and (time.time() - float(p.get("ts", 0)) <= 45.0) and (p.get("did") in ("", dev_id)):
+                p["did"] = dev_id
+                rec["paired"] = True
+                auto_ble_rec = dict(rec)
+                auto_ble_reason = "已搜到蓝牙，准备推送 Wi-Fi"
+            # 2) 已配对过的老设备，开机/打开软件后只要尚未确认同网 Wi-Fi 在线 -> 自动连蓝牙保底！
+            elif rec.get("paired", False) and dev_id not in self._manual_disconnected_ids:
+                w_last = float(rec.get("wifi_last_seen") or 0.0)
+                wifi_fresh = bool(rec.get("ip")) and w_last > 0 and (now - w_last) <= DEVICE_ONLINE_SEC
+                if not wifi_fresh and not self.link.is_ble_connected(dev_id):
+                    auto_ble_rec = dict(rec)
+                    auto_ble_reason = "当前未同网在线"
+
         if log_line:
             self.log(log_line)
         if should_save:
             self.root.after(0, self._save_devices)
+        if auto_ble_rec:
+            self._maybe_auto_ble(dev_id, auto_ble_rec, auto_ble_reason)
         self.root.after(0, self._refresh_device_list)
 
-    def on_robot_seen(self, msg, source_ip):
+    def on_robot_seen(self, msg, source_ip, from_udp: bool = True):
         info = robot_from_packet(msg, source_ip)
         if not info:
             return
@@ -1906,6 +2471,7 @@ class DeskBotApp:
         should_save = False
         auto_connected = False
         upgraded_pending = False
+        trigger_udp_probe = False
 
         with self._dev_lock:
             dev_id = deskbot_key(info.get("name"), info["id"])
@@ -1969,38 +2535,81 @@ class DeskBotApp:
             rec["ip"] = info["ip"]
             if info["ver"]:
                 rec["ver"] = info["ver"]
-            rec["wifi_last_seen"] = now
-            if not was_wifi_online:
-                log_line = f"[Wi-Fi发现] {info['name']}  {info['ip']}"
 
-            # 场景1：手机配网完成，首次打开电脑软件且同局域网发现机器人 -> 零点击自动连接！
-            if not self.wifi_connected_ids and not self.link.connected_ble_ids():
-                self.wifi_connected_ids.add(dev_id)
-                self.primary_id = dev_id
-                auto_connected = True
-                should_save = True
+            if not from_udp:
+                # 仅由蓝牙回报的 IP：不直接标记为同局域网在线，如果电脑确实在同一子网则立刻发 UDP 核实
+                if find_same_subnet_local_ip(info["ip"]):
+                    trigger_udp_probe = True
+            else:
+                rec["wifi_last_seen"] = now
+                rec["paired"] = True
+                if not was_wifi_online:
+                    ssid_s = f" ({rec.get('ssid')})" if rec.get("ssid") else ""
+                    log_line = f"[Wi-Fi发现] {info['name']}  {info['ip']}{ssid_s}"
 
-            # 场景2：单连接模式下正在用蓝牙配网等待切入的新机器人终于拿到 Wi-Fi IP -> 无缝事务切换！
-            elif self.pending_ble_switch_id == dev_id:
-                self.pending_ble_switch_id = ""
-                if self.conn_mode_var.get() == "single":
-                    self.wifi_connected_ids = {dev_id}
-                else:
+                single = (self.conn_mode_var.get() == "single")
+                # 当前是否已有至少一台真正在线的 Wi-Fi 连接机器人
+                any_conn_online = any(
+                    did in self.devices
+                    and float(self.devices[did].get("wifi_last_seen") or 0) > 0
+                    and (now - float(self.devices[did].get("wifi_last_seen") or 0)) <= DEVICE_ONLINE_SEC
+                    for did in self.wifi_connected_ids
+                )
+
+                # 场景1：单连接模式下正在用蓝牙配网等待切入的新机器人终于在同局域网 UDP 在线 -> 无缝切换！
+                if self.pending_ble_switch_id == dev_id:
+                    self.pending_ble_switch_id = ""
+                    self._manual_disconnected_ids.discard(dev_id)
+                    if single:
+                        self.wifi_connected_ids = {dev_id}
+                    else:
+                        self.wifi_connected_ids.add(dev_id)
+                    self.primary_id = dev_id
+                    upgraded_pending = True
+                    should_save = True
+
+                # 场景2：同局域网发现机器人且当前没有在线的 Wi-Fi 连接 -> 自动连接（多台在线时默认连列表靠上的一台）！
+                elif not any_conn_online and dev_id not in self._manual_disconnected_ids:
+                    if single:
+                        online_cands = [
+                            (r.get("name") or k, k)
+                            for k, r in self.devices.items()
+                            if k not in self._manual_disconnected_ids
+                            and r.get("ip")
+                            and (now - float(r.get("wifi_last_seen") or 0)) <= DEVICE_ONLINE_SEC
+                        ]
+                        online_cands.sort()
+                        pick_id = online_cands[0][1] if online_cands else dev_id
+                        self.wifi_connected_ids = {pick_id}
+                        self.primary_id = pick_id
+                    else:
+                        self.wifi_connected_ids.add(dev_id)
+                        if not self.primary_id:
+                            self.primary_id = dev_id
+                    auto_connected = True
+                    should_save = True
+
+                # 场景3：多连接模式下同局域网新上线机器人 -> 自动连入（除非用户手动断开过）
+                elif (not single) and dev_id not in self.wifi_connected_ids and dev_id not in self._manual_disconnected_ids:
                     self.wifi_connected_ids.add(dev_id)
-                self.primary_id = dev_id
-                upgraded_pending = True
-                should_save = True
+                    if not self.primary_id:
+                        self.primary_id = dev_id
+                    auto_connected = True
+                    should_save = True
 
-            # 场景3：多连接模式下，蓝牙已连的机器人刚配好网拿到 IP -> 自动补上 Wi-Fi 通道！
-            elif self.link.is_ble_connected(dev_id) and dev_id not in self.wifi_connected_ids:
-                if self.conn_mode_var.get() == "single":
-                    self.wifi_connected_ids = {dev_id}
-                else:
-                    self.wifi_connected_ids.add(dev_id)
-                self.primary_id = dev_id
-                upgraded_pending = True
-                should_save = True
+                # 场景4：蓝牙已连的机器人刚配好网进入同一 Wi-Fi -> 自动升级为 Wi-Fi
+                elif self.link.is_ble_connected(dev_id) and dev_id not in self.wifi_connected_ids and dev_id not in self._manual_disconnected_ids:
+                    if single:
+                        self.wifi_connected_ids = {dev_id}
+                    else:
+                        self.wifi_connected_ids.add(dev_id)
+                    self.primary_id = dev_id
+                    upgraded_pending = True
+                    should_save = True
 
+        if trigger_udp_probe:
+            self._sync_probe_ips()
+            self._run_async(self.link._send_discover)
         if log_line:
             self.log(log_line)
         if auto_connected:
@@ -2009,8 +2618,9 @@ class DeskBotApp:
         elif upgraded_pending:
             self.log(f"[配网成功] {info['name']} 已连入同一 Wi-Fi ({info['ip']})，自动切换语音与控屏通道！")
             self._apply_wifi_connections()
-        elif dev_id in self.wifi_connected_ids and ip_changed:
-            self.log(f"[Wi-Fi] {info['name']} IP 更新为 {info['ip']}，正在重连语音通道")
+        elif from_udp and dev_id in self.wifi_connected_ids and (ip_changed or not was_wifi_online):
+            if ip_changed:
+                self.log(f"[Wi-Fi] {info['name']} IP 更新为 {info['ip']}，正在重连语音通道")
             self._apply_wifi_connections()
 
         if should_save:
@@ -2038,19 +2648,22 @@ class DeskBotApp:
 
         single = (self.conn_mode_var.get() == "single")
         name = rec.get("name") or dev_id
+        self._manual_disconnected_ids.discard(dev_id)
 
         # 情况 A：目标机器人有可用 Wi-Fi（已在线或手动添加的 IP）
         if wifi_fresh or (has_wifi and not has_ble):
             self.pending_ble_switch_id = ""
+            auto_ble_old = []
             if single:
                 old_ids = self.wifi_connected_ids - {dev_id}
                 self.wifi_connected_ids = {dev_id}
-                # 切到新 Wi-Fi 机器人时，清理其他机器人的蓝牙中继（原机器人在路由器上保持在线，随时可切回）
-                for bid in list(self.link.connected_ble_ids()):
-                    if bid != dev_id:
-                        self.link.disconnect_ble(bid)
+                # 单连接切到新机器人时：被断开 Wi-Fi 的旧机器人自动连上蓝牙保持待命（方便随时切回/换网）
+                with self._dev_lock:
+                    for oid in old_ids:
+                        if oid in self.devices:
+                            auto_ble_old.append((oid, dict(self.devices[oid])))
                 if old_ids:
-                    self.log(f"[切换] 单连接已切换至 {name} ({rec['ip']})，原机器人仍留在 Wi-Fi 列表可随时切回")
+                    self.log(f"[切换] 单连接已切换至 {name} ({rec['ip']})，被切走的机器人将自动连上蓝牙待命")
                 else:
                     self.log(f"[连接] 已通过 Wi-Fi 连接 {name} ({rec['ip']})")
             else:
@@ -2058,6 +2671,8 @@ class DeskBotApp:
                 self.log(f"[多连接] 已加入 Wi-Fi 连接：{name} ({rec['ip']})")
             self.primary_id = dev_id
             self._apply_wifi_connections()
+            for oid, orec in auto_ble_old:
+                self._maybe_auto_ble(oid, orec, "Wi-Fi 已切走")
 
         # 情况 B：目标机器人还没在当前 Wi-Fi 在线，但搜到了蓝牙 -> 用蓝牙做安全配网中继！
         elif has_ble:
@@ -2085,6 +2700,7 @@ class DeskBotApp:
             return
         name = rec.get("name") or dev_id
         if self.link.is_ble_connected(dev_id):
+            self._manual_keep_ble_ids.discard(dev_id)
             self.link.disconnect_ble(dev_id)
             if self.pending_ble_switch_id == dev_id:
                 self.pending_ble_switch_id = ""
@@ -2094,6 +2710,7 @@ class DeskBotApp:
                 messagebox.showinfo("提示", f"暂未搜到 {name} 的蓝牙地址，请点「扫描蓝牙」稍等几秒再试")
                 self.link.trigger_ble_scan()
                 return
+            self._manual_keep_ble_ids.add(dev_id)
             self.link.connect_ble(dev_id, rec["ble_address"], name)
 
     def _scan_ble_now(self):
@@ -2116,20 +2733,28 @@ class DeskBotApp:
             return
 
         with self._dev_lock:
-            name = (self.devices.get(dev_id) or {}).get("name") or dev_id
+            rec = dict(self.devices.get(dev_id) or {})
+            name = rec.get("name") or dev_id
+        was_wifi = dev_id in self.wifi_connected_ids
+        self._manual_disconnected_ids.add(dev_id)
         self.wifi_connected_ids.discard(dev_id)
         self._presence_map.pop(dev_id, None)
         if self.pending_ble_switch_id == dev_id:
             self.pending_ble_switch_id = ""
-        if self.link.is_ble_connected(dev_id):
-            self.link.disconnect_ble(dev_id)
         if self.primary_id == dev_id:
             self.primary_id = next(iter(self.wifi_connected_ids), "")
         self._apply_wifi_connections()
+        if was_wifi and rec.get("ble_address") and not self.link.is_ble_connected(dev_id):
+            # 主动断开 Wi-Fi 时自动接上蓝牙待命（再次点断开则会把蓝牙也断开）
+            self._maybe_auto_ble(dev_id, rec, "Wi-Fi 已断开")
+            self.log(f"[连接] 已断开 {name} 的 Wi-Fi，自动连上蓝牙保持待命")
+        else:
+            if self.link.is_ble_connected(dev_id):
+                self.link.disconnect_ble(dev_id)
+            self.log(f"[连接] 已断开 {name}（机器人本身保持待命，随时可重连）")
         self._save_devices()
         self._dev_sig = None
         self._refresh_device_list()
-        self.log(f"[连接] 已断开 {name}（机器人本身保持待命，随时可重连）")
 
     def _ask_fields(self, title, fields):
         win = tk.Toplevel(self.root)
@@ -2238,33 +2863,72 @@ class DeskBotApp:
         self._dev_sig = None
         self._refresh_device_list()
 
+    def _execute_ble_wifi_push(self, did: str):
+        """在确认蓝牙已连上后执行安全配网事务：
+        1) 断开旧 Wi-Fi 语音通道（防止旧 IP 残留）
+        2) 严格通过蓝牙保底通道下发新 Wi-Fi 账号密码
+        3) 保持蓝牙连接，实时接收板端回传的连接进度/失败原因，直到新 Wi-Fi 同网确认后再自动断蓝牙。"""
+        p = self._pending_wifi_push
+        if not p or p.get("did") != did:
+            return
+        ssid = p["ssid"]
+        pwd = p["pwd"]
+        self._pending_wifi_push = None
+
+        with self._dev_lock:
+            rec = dict(self.devices.get(did) or {})
+            if did in self.devices:
+                self.devices[did]["wifi_last_seen"] = 0.0
+                self.devices[did]["paired"] = True
+        name = rec.get("name") or did
+
+        # 先断开旧 Wi-Fi/TCP 目标，留蓝牙作为保底沟通底线
+        if did in self.wifi_connected_ids:
+            self.wifi_connected_ids.discard(did)
+            self._apply_wifi_connections()
+        self.pending_ble_switch_id = did
+        self._manual_disconnected_ids.discard(did)
+
+        payload = {"cmd": "set_wifi", "ssid": ssid, "pass": pwd}
+        used = self.link.send_json_to(did, payload, prefer_ble=True, ble_only=True)
+        if used == "BLE":
+            self.log(f"[配网] 已通过蓝牙保底通道向 {name} 下发 Wi-Fi「{ssid}」（蓝牙保持连接，将实时回传连网进度或失败原因）")
+        else:
+            self.log(f"[配网] 蓝牙写入 {name} 失败，请确认设备已开机且蓝牙距离正常后重试")
+        self._dev_sig = None
+        self._refresh_device_list()
+
     def _send_wifi_cfg(self):
+        """蓝牙保底优先配网：绝不盲走 Wi-Fi 推送！
+        若蓝牙已连 -> 立刻断旧 Wi-Fi 并走蓝牙下发；
+        若蓝牙未连 -> 先自动连接蓝牙，连上后自动断旧 Wi-Fi 并走蓝牙下发（失败时蓝牙永不断链）。"""
         ssid = self.ssid_var.get().strip()
         pwd = self.pass_var.get()
         if not ssid:
             messagebox.showwarning("提示", "请先填写 2.4GHz Wi-Fi / 热点名称")
             return
         self._persist_cfg()
-        did, rec, ch_hint = self._resolve_wifi_push_target()
+        did, rec, _ch_hint = self._resolve_wifi_push_target()
         name = rec.get("name") or did or "附近机器人"
-        payload = {"cmd": "set_wifi", "ssid": ssid, "pass": pwd}
 
-        if did:
-            # 若目标已连蓝牙则优先走蓝牙（换网时更稳）；否则走已连 Wi-Fi
-            used = self.link.send_json_to(did, payload, prefer_ble=self.link.is_ble_connected(did))
-            if used:
-                self.log(f"[配网] 已通过 {used} 向 {name} 推送 Wi-Fi：{ssid}（连上同一网络后将自动开启语音通道）")
-                return
-            if rec.get("ble_address"):
-                self.log(f"[配网] 正在通过蓝牙向 {name} 写入 Wi-Fi：{ssid}...")
-                self._run_async(lambda: self.link.provision_over_ble(ssid, pwd, rec["ble_address"], name))
+        if self.link.usb_connected and not did:
+            if self.link.send_json_to("", {"cmd": "set_wifi", "ssid": ssid, "pass": pwd}):
+                self.log(f"[配网] 已通过 USB 推送 Wi-Fi：{ssid}")
                 return
 
-        if self.link.usb_connected and self.link.send_json_to("", payload):
-            self.log(f"[配网] 已通过 USB 推送 Wi-Fi：{ssid}")
+        self._pending_wifi_push = {"did": did, "ssid": ssid, "pwd": pwd, "ts": time.time()}
+
+        if did and self.link.is_ble_connected(did):
+            self._execute_ble_wifi_push(did)
             return
-        self.log("[配网] 当前未选中已连设备，改为自动搜索附近 DeskBot 蓝牙写入 Wi-Fi...")
-        self._run_async(lambda: self.link.provision_over_ble(ssid, pwd))
+
+        if did and rec.get("ble_address"):
+            self.log(f"[配网] 蓝牙保底优先：正在先连接 {name} 蓝牙，连上后再断开旧 Wi-Fi 并写入「{ssid}」…")
+            self.link.connect_ble(did, rec["ble_address"], name)
+            return
+
+        self.log(f"[配网] 正在扫描附近 DeskBot 蓝牙以建立保底配网通道，搜到后将自动连接并写入「{ssid}」…")
+        self.link.trigger_ble_scan()
 
     def _refresh_monitors_ui(self):
         def _work():
@@ -2368,10 +3032,25 @@ class DeskBotApp:
                 self._last_bg_ready = (dev_id, bg_ready)
                 self.log(f"[空座背景][{dev_name}] " + ("从 Flash 自动恢复" if int(bg_ready) else "待静止自动采集"))
 
+        # v1.0.2 实时眼神注视度同步到自然对话引擎 + UI
+        look_now = msg.get("look")
+        look_pk = msg.get("look_pk")
+        face_area = msg.get("fa", 0)
+        look_txt = ""
+        if look_now is not None:
+            ln = int(look_now)
+            lp = int(look_pk if look_pk is not None else ln)
+            if ip:
+                self.ai.update_gaze_from_heartbeat(ip, ln, lp, int(faces), int(face_area or 0))
+            look_txt = f" 注视:{ln}%"
+            if not self.primary_id or dev_id == self.primary_id or len(self.wifi_connected_ids) <= 1:
+                self._last_live_gaze = (ln, lp)
+                self.root.after(0, self._update_att_live_label)
+
         # 只在主设备或当前单设备时刷新顶部在座栏，避免多机互相覆盖闪烁
         if not self.primary_id or dev_id == self.primary_id or len(self.wifi_connected_ids) <= 1:
             seat_txt = "在座" if (seated or faces > 0) else "离座"
-            status_text = f"[{dev_name}] {seat_txt} (人脸:{faces} 占座:{occ}%) | 状态:{evt} | 离开:{away_s}s{extra}" + (f" | {bg_txt}" if bg_txt else "")
+            status_text = f"[{dev_name}] {seat_txt} (人脸:{faces} 占座:{occ}%{look_txt}) | 状态:{evt} | 离开:{away_s}s{extra}" + (f" | {bg_txt}" if bg_txt else "")
             self.root.after(0, lambda t=status_text: self.lbl_face.config(text=t))
 
         self.disp.off_mode = self.off_mode_var.get()

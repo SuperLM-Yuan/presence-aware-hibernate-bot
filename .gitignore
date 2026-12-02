@@ -33,6 +33,7 @@ pc_controller/models/
 # 克隆后复制 config.example.json 改名为 config.json 再填自己的 Key。
 pc_controller/config.json
 pc_controller/config.json.bak
+pc_controller/voiceprints.json
 
 # ============================================================
 # 出厂固件备份（7MB，含整机原始镜像，不随开源仓库分发）

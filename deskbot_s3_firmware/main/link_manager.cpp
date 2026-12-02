@@ -26,7 +26,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 static const char *TAG = "LINK_MGR";
-static const char *FW_VER = "1.0.1";
+static const char *FW_VER = "1.0.2";
 static constexpr int UDP_PORT = 19527;
 static LinkManager *g_link = nullptr;
 static esp_netif_t *s_ap_netif = nullptr;
@@ -770,9 +770,15 @@ void LinkManager::send_udp(const char *json_line) {
     struct sockaddr_in dst = {};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(UDP_PORT);
-    // 始终广播，同一局域网里的每台控制软件都能看见这台机器人。
+    size_t slen = strlen(json_line);
+    // 1) 广播给同局域网里的所有控制软件
     dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    sendto(udp_sock_, json_line, strlen(json_line), 0, (struct sockaddr *)&dst, sizeof(dst));
+    sendto(udp_sock_, json_line, slen, 0, (struct sockaddr *)&dst, sizeof(dst));
+    // 2) 若已学到电脑 IP，额外单播一份（部分手机热点会拦截局域网广播，但单播 100% 畅通）
+    if (pc_ip_be_ != 0) {
+        dst.sin_addr.s_addr = pc_ip_be_;
+        sendto(udp_sock_, json_line, slen, 0, (struct sockaddr *)&dst, sizeof(dst));
+    }
 }
 
 void LinkManager::send_ble(const char *json_line) {
@@ -817,12 +823,14 @@ void LinkManager::send_event(const char *event_name, int faces, int away_sec, bo
         if ((unsigned char)c >= 0x20 && c != '"' && c != '\\') safe_ssid[j++] = c;
     }
     safe_ssid[j] = '\0';
-    char buf[640];
+    char buf[700];
     snprintf(buf, sizeof(buf),
-             "{\"event\":\"%s\",\"faces\":%d,\"seated\":%d,\"occ\":%d,\"away_s\":%d,\"mode\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"wst\":%d,\"wr\":%d,\"wd\":\"%s\",\"bg\":%d,\"mic\":%d,\"spk\":%d,\"rms\":%d,\"sp\":%d,\"id\":\"%s\",\"name\":\"%s\",\"ver\":\"%s\"}\n",
+             "{\"event\":\"%s\",\"faces\":%d,\"seated\":%d,\"occ\":%d,\"away_s\":%d,\"mode\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"wst\":%d,\"wr\":%d,\"wd\":\"%s\",\"bg\":%d,\"mic\":%d,\"spk\":%d,\"rms\":%d,\"sp\":%d,\"look\":%d,\"look_pk\":%d,\"fa\":%d,\"id\":\"%s\",\"name\":\"%s\",\"ver\":\"%s\"}\n",
              event_name, faces, seated ? 1 : 0, occ, away_sec, conn_badge(), ip_str_, safe_ssid,
              wifi_state_, wifi_reason_, wifi_diag_, bg_ready_ ? 1 : 0,
-             v_mic_ok_, v_spk_ok_, v_rms_, v_speech_, device_id_, device_name_, FW_VER);
+             v_mic_ok_, v_spk_ok_, v_rms_, v_speech_,
+             att_look_now_, att_look_peak_, att_face_area_,
+             device_id_, device_name_, FW_VER);
     if (usb_mode_) {
         usb_serial_jtag_write_bytes(buf, strlen(buf), pdMS_TO_TICKS(50));
     } else {
@@ -832,6 +840,7 @@ void LinkManager::send_event(const char *event_name, int faces, int away_sec, bo
 }
 
 void LinkManager::handle_rx_line(const char *line, uint32_t reply_ip_be) {
+    if (reply_ip_be != 0) pc_ip_be_ = reply_ip_be;
     cJSON *root = cJSON_Parse(line);
     if (!root) return;
 

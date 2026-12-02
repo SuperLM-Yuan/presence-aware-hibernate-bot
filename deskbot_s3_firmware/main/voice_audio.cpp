@@ -25,6 +25,7 @@ static constexpr uint8_t PKT_SNAP_REQ = 0x05;
 static constexpr uint8_t PKT_SNAP_JPG = 0x06;
 static constexpr uint8_t PKT_AI_STATE = 0x07;
 static constexpr uint8_t PKT_PING     = 0x08;
+static constexpr uint8_t PKT_PONG     = 0x09;
 
 static SemaphoreHandle_t g_tx_mutex = nullptr;
 
@@ -200,6 +201,9 @@ void VoiceAudio::server_loop() {
         int64_t spk_last_ms = 0;
         int64_t last_rx_ms = esp_timer_get_time() / 1000;
         ESP_LOGI(TAG, "PC AI gateway connected");
+        // 立刻回一个 PKT_PONG，供电脑端验证是真正连上了 ESP32-S3（防止被 Clash/TUN 虚拟网卡假握手欺骗！）
+        uint8_t ver_tag = 2;
+        send_frame(PKT_PONG, &ver_tag, 1);
 
         while (true) {
             int64_t now = esp_timer_get_time() / 1000;
@@ -283,9 +287,9 @@ void VoiceAudio::server_loop() {
                         skip -= c;
                     }
                 }
-                if (st <= AI_ST_SPEAKING) ai_state_ = (AiVisualState)st;
+                if (st <= AI_ST_CURIOUS) ai_state_ = (AiVisualState)st;
             } else if (type == PKT_PING) {
-                // Keepalive acknowledged via last_rx_ms
+                // Keepalive acknowledged via last_rx_ms + reply PKT_PONG
                 if (len > 0) {
                     size_t rem = len;
                     while (rem > 0) {
@@ -295,6 +299,8 @@ void VoiceAudio::server_loop() {
                     }
                     if (rem != 0) break;
                 }
+                uint8_t ver_tag = 2;
+                send_frame(PKT_PONG, &ver_tag, 1);
             } else {
                 size_t rem = len;
                 while (rem > 0) {
@@ -332,6 +338,8 @@ void VoiceAudio::mic_loop() {
     bool in_speech = false;
     int silence_frames = 0;
     int speech_frames = 0;
+    int speech_look_peak = 0;
+    int speech_max_faces = 0;
     float noise_floor = 150.0f;
     float speech_peak = 200.0f;
     float dc_prev_x = 0.0f;
@@ -392,8 +400,11 @@ void VoiceAudio::mic_loop() {
                     in_speech_ = true;
                     silence_frames = 0;
                     speech_peak = (float)rms;
-                    ai_state_ = AI_ST_LISTENING;
+                    speech_look_peak = gaze_look_now_;
+                    speech_max_faces = gaze_face_cnt_;
+                    // 只有真正连上了电脑语音网关时，才切到 LISTENING... 绿眼，避免未连电脑时误导用户！
                     if (client_fd_ >= 0) {
+                        ai_state_ = AI_ST_LISTENING;
                         int start = (pr_head - pr_count + PREROLL_FRAMES) % PREROLL_FRAMES;
                         for (int k = 0; k < pr_count; ++k) {
                             int idx = (start + k) % PREROLL_FRAMES;
@@ -406,6 +417,8 @@ void VoiceAudio::mic_loop() {
                 speech_frames = 0;
             }
         } else {
+            if (gaze_look_now_ > speech_look_peak) speech_look_peak = gaze_look_now_;
+            if (gaze_face_cnt_ > speech_max_faces) speech_max_faces = gaze_face_cnt_;
             if (client_fd_ >= 0) {
                 send_frame(PKT_MIC_PCM, pcm16, n_frames * sizeof(int16_t));
             }
@@ -427,11 +440,30 @@ void VoiceAudio::mic_loop() {
                 silence_frames = 0;
             }
             if (silence_frames >= 45 || speech_frames >= 350) {
-                if (client_fd_ >= 0) send_frame(PKT_MIC_END, nullptr, 0);
+                if (client_fd_ >= 0) {
+                    auto clamp_u8 = [](int v, int hi) -> uint8_t {
+                        if (v < 0) return 0;
+                        if (v > hi) return (uint8_t)hi;
+                        return (uint8_t)v;
+                    };
+                    uint8_t meta[8] = {
+                        1,
+                        clamp_u8(gaze_look_now_, 100),
+                        clamp_u8(gaze_recent_peak_, 100),
+                        clamp_u8(speech_look_peak, 100),
+                        clamp_u8(gaze_face_cnt_, 15),
+                        clamp_u8(speech_max_faces, 15),
+                        clamp_u8(gaze_face_area_, 100),
+                        (uint8_t)(gaze_valid_ ? 1 : 0),
+                    };
+                    send_frame(PKT_MIC_END, meta, sizeof(meta));
+                }
                 in_speech = false;
                 in_speech_ = false;
                 silence_frames = 0;
                 speech_frames = 0;
+                speech_look_peak = 0;
+                speech_max_faces = 0;
                 speech_peak = 200.0f;
                 ai_state_ = AI_ST_IDLE;
             }
