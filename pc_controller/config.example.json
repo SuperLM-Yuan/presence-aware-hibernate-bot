@@ -14,7 +14,12 @@
   "ai_api_key": "",
   "ai_model": "glm-4v-flash",
   "wake_words": "小智,你好小智,机器人",
-  "free_talk": true,
+  "free_talk": false,
+  "dialog_mode": "natural",
+  "vp_threshold": 0.48,
+  "vp_strict_owner": false,
+  "allow_clarify": true,
+  "gaze_boost": true,
   "tts_voice": "zh-CN-XiaoxiaoNeural",
   "tts_volume": 0.85,
   "asr_model": "small"
