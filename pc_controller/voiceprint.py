@@ -236,6 +236,7 @@ class VoiceprintEngine:
         self._enrolling = False
         self._enroll_target = 3
         self._enroll_collected = 0
+        self._enroll_accept_after = 0.0
         self._enroll_cb: Optional[Callable[[dict], None]] = None
 
         self._load_profile()
@@ -401,6 +402,14 @@ class VoiceprintEngine:
         with self._lock:
             return self._enrolling
 
+    def enroll_accept_after(self) -> float:
+        with self._lock:
+            return self._enroll_accept_after
+
+    def bump_enroll_gate(self, delay_sec: float = 0.45):
+        with self._lock:
+            self._enroll_accept_after = max(self._enroll_accept_after, time.time() + delay_sec)
+
     def begin_enrollment(
         self,
         target_samples: int = 3,
@@ -417,6 +426,8 @@ class VoiceprintEngine:
             self._enrolling = True
             self._enroll_target = max(1, int(target_samples))
             self._enroll_collected = 0
+            # 只接收“打开向导之后”才开始说的新语音段，彻底杜绝打开瞬间把旧缓冲杂音误录成第 1 句！
+            self._enroll_accept_after = time.time() + 0.35
             self._enroll_cb = on_update
         self.log(
             f"[声纹] 进入主人声纹录入模式（目标 {target_samples} 句，"

@@ -493,12 +493,23 @@ void LinkManager::commit_pending_wifi() {
         wifi_busy_fail_cnt_ = 0;
         sta_fail_streak_ = 0;
         portal_holding_sta_ = false;
-        quiet_disconnect_ = true;
-        if (setup_ap_) esp_wifi_set_mode(WIFI_MODE_APSTA);
-        wifi_next_try_ms_ = now_ms() + 1200;
+        if (setup_ap_) {
+            quiet_disconnect_ = false;
+            esp_wifi_set_mode(WIFI_MODE_APSTA);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            wifi_next_try_ms_ = now_ms() + 400;
+        } else if (wifi_connected_) {
+            quiet_disconnect_ = true;
+            esp_wifi_disconnect();
+            wifi_next_try_ms_ = now_ms() + 1200;
+        } else {
+            quiet_disconnect_ = false;
+            esp_wifi_disconnect();
+            wifi_next_try_ms_ = now_ms() + 600;
+        }
         set_wifi_diag("正在连接你填写的网络");
-        esp_wifi_disconnect();
-        ESP_LOGI(TAG, "commit wifi '%s': will connect in 1.2s", wifi_ssid_);
+        ESP_LOGI(TAG, "commit wifi '%s': mode=%s will connect soon",
+                 wifi_ssid_, setup_ap_ ? "AP->APSTA" : "STA");
     }
 }
 

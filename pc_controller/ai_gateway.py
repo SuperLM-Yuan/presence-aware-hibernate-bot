@@ -365,7 +365,7 @@ VISION_KEYWORDS = (
 )
 
 ASR_HALLUCINATIONS = (
-    "谢谢观看", "感谢观看", "请不吝点赞", "字幕由", "字幕提供", "订阅频道",
+    "谢谢观看", "感谢观看", "谢谢收看", "谢谢经理", "请不吝点赞", "字幕由", "字幕提供", "订阅频道",
     "优优独播", "Amara.org", "by索兰娅", "点赞订阅", "谢谢大家",
     # whisper 在噪声段最爱吐的几句（含之前 initial_prompt 的残留）
     "请帮我看看这个是什么东西", "请帮我看看这是什么东西",
@@ -808,6 +808,7 @@ class AiVoiceGateway:
                     pass
 
                 mic_buf = bytearray()
+                mic_start_t = 0.0
                 while self.running and not c.stop_flag and c.connected:
                     if not self.get_cfg().get("ai_enabled", True):
                         break
@@ -830,11 +831,13 @@ class AiVoiceGateway:
                         c.has_pong = True
                         continue
                     elif pkt_type == PKT_MIC_PCM:
+                        if len(mic_buf) == 0:
+                            mic_start_t = time.time()
                         if len(mic_buf) < 16000 * 2 * 12:
                             mic_buf.extend(payload)
                         c.mic_bytes += len(payload)
                         nowt = time.time()
-                        if self.voiceprint.is_enrolling() and (nowt - getattr(c, "_vp_ui_t", 0.0) >= 0.25):
+                        if self.voiceprint.is_enrolling() and mic_start_t >= self.voiceprint.enroll_accept_after() and (nowt - getattr(c, "_vp_ui_t", 0.0) >= 0.25):
                             c._vp_ui_t = nowt
                             self.voiceprint.notify_stage("recording", f"{len(mic_buf) / 32000.0:.1f}s")
                         if nowt - c.mic_log_t >= 1.5:
@@ -844,6 +847,7 @@ class AiVoiceGateway:
                             c.mic_log_t = nowt
                     elif pkt_type == PKT_MIC_END:
                         dur = len(mic_buf) / 32000.0
+                        seg_start_t = mic_start_t or (time.time() - dur)
                         gaze_snap = None
                         if len(payload) >= 8 and payload[0] == 1:
                             from natural_attention import GazeSnapshot
@@ -859,19 +863,20 @@ class AiVoiceGateway:
                         if len(mic_buf) >= 16000 * 2 * 0.45:
                             pcm_copy = bytes(mic_buf)
                             _save_debug_wav(pcm_copy)
-                            if self.voiceprint.is_enrolling():
+                            if self.voiceprint.is_enrolling() and seg_start_t >= self.voiceprint.enroll_accept_after():
                                 self.voiceprint.notify_stage("analyzing", f"{dur:.1f}s")
                             try:
-                                self._audio_q.put_nowait((c.ip, c.name, pcm_copy, gaze_snap))
+                                self._audio_q.put_nowait((c.ip, c.name, pcm_copy, gaze_snap, seg_start_t))
                                 gtxt = f"，注视峰值 {gaze_snap.best_look}%" if (gaze_snap and gaze_snap.valid) else ""
                                 self.log(f"[语音][{c.name}] 语音段结束（{dur:.1f}s{gtxt}），送去识别…")
                             except queue.Full:
                                 self.log(f"[语音][{c.name}] 识别队列满，丢弃这一段")
                         else:
-                            if self.voiceprint.is_enrolling() and dur >= 0.12:
+                            if self.voiceprint.is_enrolling() and seg_start_t >= self.voiceprint.enroll_accept_after() and dur >= 0.12:
                                 self.voiceprint.notify_rejected(f"这段太短了（{dur:.2f}s），请说一句完整的话")
                             self.log(f"[语音][{c.name}] 语音段过短（{dur:.2f}s < 0.45s），已丢弃")
                         mic_buf.clear()
+                        mic_start_t = 0.0
                         c.mic_bytes = 0
                         c.mic_log_t = time.time()
                     elif pkt_type == PKT_SNAP_JPG:
@@ -1065,9 +1070,11 @@ class AiVoiceGateway:
         if not base_url or not model:
             return "请先在电脑端 AI 设置页填写模型地址和模型名称。"
 
+        week_cn = ("一", "二", "三", "四", "五", "六", "日")[time.localtime().tm_wday]
+        now_str = time.strftime(f"%Y年%m月%d日 %H:%M 星期{week_cn}")
         sys_prompt = (
-            "你是运行在 ESP32-S3 桌面小机器人上的中文语音助手“小智”。"
-            "请用自然、亲切、简短的口语回复，**不超过40个字**（板子是半双工，说太久用户没法插话），"
+            f"你是运行在 ESP32-S3 桌面小机器人上的中文语音助手“小智”（当前真实时间：{now_str}）。"
+            "请用自然、亲切、极简的口语回复，**严格不超过35个字**（板子是半双工，说太久用户没法插话），"
             "不要使用任何 Markdown 符号、编号列表或星号。"
             "如果附带了摄像头照片，直接用一句话说出你看到的主要物体并回答用户问题，不要罗列细节。"
             "如果用户的话听不清或无意义，就轻松地问一句“没听清，你再说一遍？”，"
@@ -1097,7 +1104,7 @@ class AiVoiceGateway:
         body = {
             "model": model,
             "messages": messages,
-            "max_tokens": 150,
+            "max_tokens": 95,
             "temperature": 0.45 if extra_system else 0.6,
         }
 
@@ -1197,6 +1204,9 @@ class AiVoiceGateway:
             return
         c.send_packet(PKT_SPK_END, b"")
         c.send_packet(PKT_AI_STATE, bytes([post_state]))
+        # 录入模式播报完“很好！请接着说下一句”后，抬高接收门槛 0.5s 防止尾音回声被误收
+        if self.voiceprint.is_enrolling():
+            self.voiceprint.bump_enroll_gate(0.5)
 
     def _schedule_curious_timeout(self, ip: str, wait_sec: float = 13.5):
         def _clear():
@@ -1229,11 +1239,15 @@ class AiVoiceGateway:
             except queue.Empty:
                 continue
 
-            if len(item) == 4:
+            if len(item) == 5:
+                ip, name, pcm_bytes, gaze_snap, seg_start_t = item
+            elif len(item) == 4:
                 ip, name, pcm_bytes, gaze_snap = item
+                seg_start_t = time.time()
             else:
                 ip, name, pcm_bytes = item
                 gaze_snap = None
+                seg_start_t = time.time()
 
             cfg = self.get_cfg()
             if not cfg.get("ai_enabled", True) and not self.voiceprint.is_enrolling():
@@ -1241,15 +1255,16 @@ class AiVoiceGateway:
 
             try:
                 self._busy = True
-                t0 = time.time()
-                text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
-                dt = time.time() - t0
-
-                # ---- 主人声纹录入模式：优先截获有效人声，不触发大模型回复 ----
+                # ---- 主人声纹录入模式：先丢弃打开向导之前/机器人播报期间录到的旧音频！ ----
                 if self.voiceprint.is_enrolling():
+                    if seg_start_t < self.voiceprint.enroll_accept_after():
+                        self.log(f"[声纹][{name}] 忽略向导打开前残留的旧语音段，等待你重新开口…")
+                        continue
+                    t0 = time.time()
+                    text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
                     clean_t = re.sub(r"[\s，。！？,.!?、]+", "", text or "")
-                    if len(clean_t) < 2:
-                        self.log(f"[声纹][{name}] 忽略背景杂音（未听出有效说话），请对着机器人清晰说一句话")
+                    if len(clean_t) < 2 or any(h in clean_t for h in ASR_HALLUCINATIONS):
+                        self.log(f"[声纹][{name}] 忽略背景杂音/幻觉(“{text}”)，请对着机器人清晰说一句话")
                         self.voiceprint.notify_rejected("没听清有效说话，请靠近机器人清晰说一句完整的话")
                         continue
                     info = self.voiceprint.feed_enrollment_audio(pcm_bytes, transcript=text)
@@ -1261,6 +1276,8 @@ class AiVoiceGateway:
                             col_n = info["collected"]
                             tgt_n = info["target"]
                             rem = tgt_n - col_n
+                            # 先抬高门槛，等机器人说完提示后再收下一句
+                            self.voiceprint.bump_enroll_gate(3.5)
                             self.on_chat("sys", f"已录入主人声纹 {col_n}/{tgt_n}（听到“{text}”），请再说 {rem} 句")
                             if rem == 1:
                                 self._enqueue_tts(ip, "很好！最后再说一句。", cfg)
@@ -1269,6 +1286,10 @@ class AiVoiceGateway:
                     else:
                         self.log(f"[声纹] 样本未采纳: {info.get('reason')}")
                     continue
+
+                t0 = time.time()
+                text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
+                dt = time.time() - t0
 
                 if not text:
                     self.log(f"[ASR][{name}] ({dt:.1f}s) 没识别出文字（说话太轻/噪音/模型未就绪），已忽略")

@@ -31,12 +31,17 @@ SELF_TALK_PATTERNS = (
     "先这样吧", "算了算了", "不管了", "麻烦死了", "累死了", "困死了", "饿死了",
     "奇怪了", "真奇怪", "搞不定", "试一下", "我看看", "让我看看", "等会儿",
     "啥玩意", "什么鬼", "神经病", "服了", "无语了",
+    "好卡", "太卡", "卡死了", "卡住了", "真慢", "好慢",
+    "肯定是这样", "肯定这样", "就是说了", "我就说", "真服了", "太难了",
 )
 
-# 明确属于打电话 / 跟旁边真人说话的模式（未注视机器人时强烈扣分）
+# 明确属于打电话 / 跟旁边真人(舍友/家人)说话的模式（未注视机器人时 0ms 直接忽略）
 TALK_TO_OTHER_PATTERNS = (
-    "喂你好", "喂你", "喂，", "你到了吗", "你在哪呢", "你过来一下", "你帮我拿",
-    "你递给我", "等一下我接个电话", "我接个电话", "先挂了", "挂了啊", "拜拜",
+    "喂你好", "喂你", "喂，", "你到了吗", "你在哪呢", "你过来一下", "过来一下",
+    "你帮我拿", "帮我拿", "拿一下", "你递给我", "帮我递", "递一下", "帮我开",
+    "关一下门", "开一下门", "关一下灯", "开一下灯", "借我", "借一下",
+    "去买", "点外卖", "吃啥", "吃什么", "走吧", "回宿舍",
+    "等一下我接个电话", "我接个电话", "先挂了", "挂了啊", "拜拜",
     "妈我", "爸我", "哥们", "兄弟你", "老板", "快递放", "外卖放",
 )
 
@@ -251,6 +256,7 @@ class NaturalAttentionEngine:
                 )
 
         # 3. 处于正常多轮对话连续追问窗口内 (18s)
+        in_followup_bonus = False
         if now < self._followup_until.get(ip, 0.0):
             if any(norm == w or (len(norm) <= 6 and w in norm) for w in END_CONVO_WORDS):
                 self.clear_state(ip)
@@ -262,10 +268,21 @@ class NaturalAttentionEngine:
                 )
             if norm in SHORT_FILLERS and g.best_look < 55:
                 return AttentionDecision("IGNORE", "", 0.12, f"追问窗口内短叹词忽略(“{text}”)")
-            return AttentionDecision(
-                "RESPOND", text, 0.90,
-                f"连续对话追问窗口内自然接话 (声纹:{vp.verdict} {vp.score:.2f}, 注视:{g.best_look}%)"
-            )
+            if any(p in norm for p in TALK_TO_OTHER_PATTERNS) and g.best_look < 65:
+                return AttentionDecision(
+                    "IGNORE", "", 0.08,
+                    f"追问窗口内检测到跟旁人/舍友说话(“{text}”，注视:{g.best_look}%)"
+                )
+            fu_direct = any(p in norm for p in DIRECT_ASSISTANT_PATTERNS)
+            fu_self = any(p in norm for p in SELF_TALK_PATTERNS)
+            # 只有明确还在看机器人(>=50%)，或给出清晰助手指令，或无摄像头且非自言自语时，才直通追问；
+            # 若主人已经转头不看机器人(注视<50%)且在随口吐槽，绝不盲目插嘴，交给下方多模态打分/裁判！
+            if (g.valid and g.best_look >= 50) or (fu_direct and not fu_self) or ((not g.valid) and not fu_self):
+                return AttentionDecision(
+                    "RESPOND", text, 0.90,
+                    f"连续对话追问窗口内自然接话 (声纹:{vp.verdict} {vp.score:.2f}, 注视:{g.best_look}%)"
+                )
+            in_followup_bonus = True
 
         # 4. 非对话空闲态 —— 0ms 快速过滤明显噪声/叹词/打电话/非主人视频人声
         if vp.enrolled and vp.verdict == "OTHER":
@@ -291,6 +308,9 @@ class NaturalAttentionEngine:
         # 5. 计算多模态综合注意力先验分 (0.0 ~ 1.0)
         score = 0.35
         reasons = []
+        if in_followup_bonus:
+            score += 0.10
+            reasons.append("刚对话过(但已转头)")
 
         # 5a. 声纹线索
         if vp.enrolled:
@@ -338,8 +358,8 @@ class NaturalAttentionEngine:
             reasons.append("疑问句式")
 
         if has_self_talk and not has_direct:
-            score -= 0.24
-            reasons.append("疑似自言自语")
+            score -= 0.28
+            reasons.append("疑似自言自语/吐槽")
 
         if len(norm) <= 3 and not has_direct and g.best_look < 55:
             score -= 0.15
@@ -378,10 +398,10 @@ class NaturalAttentionEngine:
         )
         prompt_ctx = (
             f"【实时多模态感知线索】声纹：{vp_desc}；视线：{gaze_desc}；综合先验分：{score:.2f}/1.00。\n"
-            f"请先像坐在桌边的贴心人类朋友一样，结合语气、内容和视线判断主人刚才这句话是不是在对你（桌面小机器人“小智”）说：\n"
-            f"1. [IGNORE] 如果是在自言自语、念叨工作/代码、叹气、看视频/念屏幕文字、或跟房间里别人/电话里说话 -> 只输出 `[IGNORE]`，不要多写任何字！\n"
+            f"你是固定在桌上的无手脚桌面小机器人“小智”。请结合语气、内容和视线判断主人刚才这句话是不是在对你说：\n"
+            f"1. [IGNORE] 只要像在自言自语、随口吐槽/抱怨（如“好卡/免费的肯定这样”）、念屏幕、或跟舍友/家人说话（尤其是“帮我拿/递东西”等需要真人动手的请求，以及主人完全没看你注视0%时的闲聊吐槽）-> 只输出 `[IGNORE]`，不要多写任何字！\n"
             f"{ask_rule}"
-            f"3. [REPLY] 如果明显是在向你提问、聊天、求助，或者主人特意瞥了你一眼跟你说话 -> 输出 `[REPLY] ` 后直接给出亲切简短的口语回复（40字内，无Markdown）。"
+            f"3. [REPLY] 如果明显是在向你提问、聊天、求助，或者主人特意看了你一眼跟你说话 -> 输出 `[REPLY] ` 后直接给出亲切简短的口语回复（严格不超过35字，无Markdown）。"
         )
 
         return AttentionDecision(
