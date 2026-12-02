@@ -1101,7 +1101,23 @@ class AiVoiceGateway:
             "temperature": 0.45 if extra_system else 0.6,
         }
 
-        resp = requests.post(url, headers=headers, json=body, timeout=45)
+        last_err = None
+        resp = None
+        for attempt in range(2):
+            try:
+                hdrs = dict(headers)
+                if attempt > 0:
+                    hdrs["Connection"] = "close"
+                resp = requests.post(url, headers=hdrs, json=body, timeout=25)
+                last_err = None
+                break
+            except (requests.exceptions.SSLError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                last_err = e
+                if attempt == 0:
+                    self.log(f"[AI] 网络/SSL 波动，正在自动重试一次… ({str(e)[:80]})")
+                    time.sleep(0.6)
+        if last_err is not None or resp is None:
+            raise last_err or RuntimeError("API 请求无响应")
         if resp.status_code != 200:
             err_msg = resp.text[:180].replace("\n", " ")
             raise RuntimeError(f"API HTTP {resp.status_code}: {err_msg}")

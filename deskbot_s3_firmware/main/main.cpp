@@ -498,8 +498,8 @@ extern "C" void app_main(void) {
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     HumanFaceDetect *detector = new HumanFaceDetect(HumanFaceDetect::MSRMNP_S8_V1, false);
-    detector->set_score_thr(0.45f, 0);
-    detector->set_score_thr(0.55f, 1);
+    detector->set_score_thr(0.42f, 0);
+    detector->set_score_thr(0.48f, 1);
 
     PresenceState state = STATE_PRESENT;
     UiPage page = UI_PAGE_ROBOT;
@@ -659,10 +659,10 @@ extern "C" void app_main(void) {
                 best_box = last_best_box;
             }
 
-            // 计算过去 4 秒内的最高注视度（即便用户在开口前 1~3 秒短暂瞥了一眼也能记住）
+            // 计算过去 6 秒内的最高注视度（即便用户在开口前几秒短暂瞥了一眼也能记住）
             int look_recent_peak = last_look_now;
             for (int i = 0; i < 24; ++i) {
-                if (glance_ring[i].ts_ms > 0 && (now_ms - glance_ring[i].ts_ms) <= 4000) {
+                if (glance_ring[i].ts_ms > 0 && (now_ms - glance_ring[i].ts_ms) <= 6000) {
                     if (glance_ring[i].score > look_recent_peak) {
                         look_recent_peak = glance_ring[i].score;
                     }

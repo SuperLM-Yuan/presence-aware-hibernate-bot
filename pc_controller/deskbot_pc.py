@@ -249,9 +249,10 @@ def get_pc_idle_seconds():
 
 
 class DisplayController:
-    def __init__(self, root, log_fn=print):
+    def __init__(self, root, log_fn=print, post_ui_fn=None):
         self.root = root
         self.log = log_fn
+        self._post_ui = post_ui_fn or (lambda fn, _d=0: self.root.after(_d, fn))
         self._lock = threading.Lock()
         self.saved_brightness = {}
         self.is_dimmed = False
@@ -318,7 +319,7 @@ class DisplayController:
             w.bind("<Button>", lambda _e: threading.Thread(target=self.wake_and_restore, args=("鼠标唤醒",), daemon=True).start())
             w.focus_force()
             self.blank_win = w
-        self.root.after(0, _create)
+        self._post_ui(_create)
 
     def _hide_blackout(self):
         def _destroy():
@@ -328,7 +329,7 @@ class DisplayController:
                 except Exception:
                     pass
                 self.blank_win = None
-        self.root.after(0, _destroy)
+        self._post_ui(_destroy)
 
     def dim_monitors(self, min_brightness=0):
         if self.is_dimmed or self.is_screen_off:
@@ -1124,7 +1125,10 @@ class DeskBotApp:
         self.cfg = load_config()
         self.log_q = queue.Queue()
         self.chat_q = queue.Queue()
-        self.disp = DisplayController(root=self.root, log_fn=self.log)
+        self._ui_q = queue.Queue()        # 所有后台线程统一通过 _post_ui() 投递到主线程执行，杜绝 Tkinter 跨线程死锁！
+        self._tray_q = queue.Queue(maxsize=8)
+        self._main_tid = threading.get_ident()
+        self.disp = DisplayController(root=self.root, log_fn=self.log, post_ui_fn=self._post_ui)
         self.disp.off_mode = self.cfg.get("off_mode", "safe_black")
 
         # Phase 1 Variables
@@ -1164,6 +1168,12 @@ class DeskBotApp:
         self._ai_cfg_cache = {}
         self._tray_paused = False
         self._tray_autostart = bool(self.autostart_var.get())
+        self._conn_mode_cache = str(self.cfg.get("conn_mode", "single"))
+        self._off_mode_cache = str(self.cfg.get("off_mode", "safe_black"))
+        self._guard_input_cache = bool(self.cfg.get("guard_input", True))
+        self._min_bright_cache = int(self.cfg.get("min_bright", 0))
+        self._dim_sec_cache = int(self.cfg.get("dim_sec", 30))
+        self._off_sec_cache = int(self.cfg.get("off_sec", 120))
         self._refresh_ai_cfg_cache()
 
         self.ai = AiVoiceGateway(
@@ -1259,9 +1269,26 @@ class DeskBotApp:
                 return k
         return "zh-CN-XiaoxiaoNeural"
 
+    def _post_ui(self, fn, delay_ms: int = 0):
+        """线程安全地投递任务到 Tkinter 主线程，绝不在后台线程调用 self.root.after()！"""
+        try:
+            self._ui_q.put_nowait((fn, int(delay_ms or 0)))
+        except Exception:
+            pass
+
     def _refresh_ai_cfg_cache(self):
         self._tray_paused = bool(self.paused_var.get())
         self._tray_autostart = bool(self.autostart_var.get())
+        if hasattr(self, "conn_mode_var"):
+            self._conn_mode_cache = self.conn_mode_var.get()
+        self._off_mode_cache = self.off_mode_var.get()
+        self._guard_input_cache = bool(self.guard_input_var.get())
+        try:
+            self._min_bright_cache = int(self.min_bright_var.get())
+            self._dim_sec_cache = int(self.dim_sec_var.get())
+            self._off_sec_cache = int(self.off_sec_var.get())
+        except Exception:
+            pass
         dmode = self.dialog_mode_var.get()
         try:
             vp_thr = float(self.vp_threshold_var.get())
@@ -1613,7 +1640,7 @@ class DeskBotApp:
                 else:
                     self.log("[Ollama] 未检测到运行中的本机 Ollama (可安装 ollama 后执行 ollama pull qwen2.5vl:7b，或切换云端免费智谱 GLM-4V)")
                     messagebox.showinfo("未检测到 Ollama", "当前未检测到本机运行 Ollama。\n\n你可以：\n1. 在上方下拉选择【智谱 GLM-4V-Flash】或【通义千问】填入免费 API Key；\n2. 或安装 Ollama 后运行 ollama pull qwen2.5vl:7b（5070 Ti 本地秒答！）。")
-            self.root.after(0, _ui)
+            self._post_ui(_ui)
         self._run_async(_work)
 
     def _save_ai_cfg(self):
@@ -1681,13 +1708,13 @@ class DeskBotApp:
             try:
                 download_asr_model(size, on_progress=_prog)
                 self.log(f"[模型] {size} 下载完成，正在加载到内存…")
-                self.root.after(0, lambda: self._on_model_downloaded(size))
+                self._post_ui(lambda: self._on_model_downloaded(size))
             except Exception as e:
                 self.log(f"[模型] 下载失败: {str(e)[:160]}")
                 self.log(f"[模型] 可手动下载后放到: {target_dir}")
             finally:
                 self._dl_running = False
-                self.root.after(0, self._restore_asr_combo)
+                self._post_ui(self._restore_asr_combo)
 
         threading.Thread(target=_work, daemon=True, name="model_dl").start()
 
@@ -1753,7 +1780,7 @@ class DeskBotApp:
         self._run_async(_work)
 
     def on_ai_status(self, text, color):
-        self.root.after(0, lambda: self.lbl_ai_status.config(text=text, foreground=color))
+        self._post_ui(lambda: self.lbl_ai_status.config(text=text, foreground=color))
 
     def _on_dialog_mode_change(self):
         m = self.dialog_mode_var.get()
@@ -1796,12 +1823,12 @@ class DeskBotApp:
             self.btn_vp_dl.config(text="⬇ 下载CAM++(27MB)", state="normal")
 
     def _on_vp_enroll_update(self, info: dict):
-        self.root.after(0, self._refresh_vp_ui)
+        self._post_ui(self._refresh_vp_ui)
         wiz = self._vp_wizard
         if wiz is not None:
-            self.root.after(0, lambda i=dict(info), w=wiz: w.on_event(i))
+            self._post_ui(lambda i=dict(info), w=wiz: w.on_event(i))
         if info.get("done"):
-            self.root.after(0, lambda: self.lbl_att_live.config(
+            self._post_ui(lambda: self.lbl_att_live.config(
                 text=f"主人声纹录入完成（共 {info.get('total', 0)} 条样本），现在关闭唤醒词也可以只认你啦！",
                 foreground="#047857",
             ))
@@ -1886,10 +1913,10 @@ class DeskBotApp:
             try:
                 download_voiceprint_model(on_log=self.log)
                 self.ai.voiceprint.ensure_model_loaded()
-                self.root.after(0, self._refresh_vp_ui)
+                self._post_ui(self._refresh_vp_ui)
             except Exception as e:
                 self.log(f"[声纹] 下载 CAM++ 模型失败: {e}")
-                self.root.after(0, self._refresh_vp_ui)
+                self._post_ui(self._refresh_vp_ui)
 
         self._run_async(_work)
 
@@ -1918,7 +1945,7 @@ class DeskBotApp:
 
     def on_ai_attention(self, info: dict):
         self._last_att_info = dict(info)
-        self.root.after(0, self._update_att_live_label)
+        self._post_ui(self._update_att_live_label)
 
     def on_ai_chat(self, role, text):
         ts = time.strftime("%H:%M:%S")
@@ -1938,7 +1965,7 @@ class DeskBotApp:
                 self._snap_photo_ref = photo
                 self.lbl_snap_img.config(image=photo, text="")
                 self.lbl_snap_info.config(text=f"实际分辨率: {w}x{h} ({len(jpg_bytes)/1024:.1f} KB)")
-            self.root.after(0, _update)
+            self._post_ui(_update)
         except Exception as e:
             self.log(f"[视觉] 缩略图解码失败: {e}")
 
@@ -1947,38 +1974,54 @@ class DeskBotApp:
         if not HAS_TRAY:
             return
         menu = pystray.Menu(
-            pystray.MenuItem("打开控制面板", lambda _icon, _item: self.root.after(0, self.show_window), default=True),
-            pystray.MenuItem("采集空座位背景 (5秒后)", lambda _icon, _item: self.root.after(0, self._calibrate_empty_seat)),
+            pystray.MenuItem("打开控制面板", lambda _icon, _item: self._post_ui(self.show_window), default=True),
+            pystray.MenuItem("采集空座位背景 (5秒后)", lambda _icon, _item: self._post_ui(self._calibrate_empty_seat)),
             pystray.MenuItem("立即恢复双屏亮度", lambda _icon, _item: self._run_async(lambda: self.disp.wake_and_restore("托盘手动恢复"))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "启用 AI 语音对话",
-                lambda _icon, _item: self.root.after(0, lambda: (self.ai_enabled_var.set(not self.ai_enabled_var.get()), self._persist_cfg())),
+                lambda _icon, _item: self._post_ui(lambda: (self.ai_enabled_var.set(not self.ai_enabled_var.get()), self._persist_cfg())),
                 checked=lambda _item: bool(self._ai_cfg_cache.get("ai_enabled", True)),
             ),
             pystray.MenuItem(
                 "暂停自动控屏",
-                lambda _icon, _item: self.root.after(0, lambda: self.paused_var.set(not self.paused_var.get())),
+                lambda _icon, _item: self._post_ui(lambda: self.paused_var.set(not self.paused_var.get())),
                 checked=lambda _item: bool(self._tray_paused),
             ),
             pystray.MenuItem(
                 "开机自动启动",
-                lambda _icon, _item: self.root.after(0, self._toggle_autostart_from_tray),
+                lambda _icon, _item: self._post_ui(self._toggle_autostart_from_tray),
                 checked=lambda _item: bool(self._tray_autostart),
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(f"退出 {APP_NAME}", lambda _icon, _item: self.root.after(0, self.quit_app)),
+            pystray.MenuItem(f"退出 {APP_NAME}", lambda _icon, _item: self._post_ui(self.quit_app)),
         )
         self.tray_icon = pystray.Icon(APP_NAME, make_tray_icon((130, 145, 165)), f"{APP_NAME} (等待连接)", menu)
-        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        threading.Thread(target=self.tray_icon.run, daemon=True, name="tray_run").start()
+        threading.Thread(target=self._tray_visual_worker, daemon=True, name="tray_vis").start()
+
+    def _tray_visual_worker(self):
+        while True:
+            item = self._tray_q.get()
+            if item is None:
+                break
+            color_rgb, tip = item
+            if self.tray_icon:
+                try:
+                    self.tray_icon.icon = make_tray_icon(color_rgb)
+                    self.tray_icon.title = tip
+                except Exception:
+                    pass
 
     def _update_tray_visual(self, color_rgb, tip):
-        if self.tray_icon:
-            try:
-                self.tray_icon.icon = make_tray_icon(color_rgb)
-                self.tray_icon.title = tip
-            except Exception:
-                pass
+        if not self.tray_icon:
+            return
+        try:
+            while self._tray_q.full():
+                self._tray_q.get_nowait()
+            self._tray_q.put_nowait((color_rgb, tip))
+        except Exception:
+            pass
 
     def hide_to_tray(self):
         if HAS_TRAY:
@@ -2267,22 +2310,28 @@ class DeskBotApp:
                         auto_ble_list.append((did, dict(rec), "Wi-Fi 已断开"))
 
                 same_net = bool(rec.get("ip")) and bool(find_same_subnet_local_ip(rec["ip"]))
+                joined = bool(rec.get("wifi_joined", wifi_fresh))
                 if is_ble_conn and is_wifi_conn:
                     if wifi_fresh:
                         state = "已连接蓝牙+Wi-Fi"
-                    elif rec.get("ssid") and not same_net:
+                    elif joined and rec.get("ssid") and not same_net:
                         state = "已连接蓝牙 (与电脑不同Wi-Fi)"
                     else:
-                        state = "已连接蓝牙 (Wi-Fi已断开)"
+                        state = "已连接蓝牙 (未连Wi-Fi)"
                 elif is_wifi_conn:
                     if wifi_fresh:
                         state = "已连接Wi-Fi"
-                    elif rec.get("ssid") and not same_net:
+                    elif joined and rec.get("ssid") and not same_net:
                         state = "不在同一Wi-Fi(需同网)"
                     else:
                         state = "Wi-Fi已断开(等待重连)"
                 elif is_ble_conn:
-                    state = "已连接蓝牙" + (" (不同Wi-Fi)" if (rec.get("ssid") and not same_net) else "")
+                    if joined and rec.get("ssid") and not same_net:
+                        state = "已连接蓝牙 (不同Wi-Fi)"
+                    elif not joined:
+                        state = "已连接蓝牙 (未连Wi-Fi)"
+                    else:
+                        state = "已连接蓝牙"
                 elif wifi_fresh and ble_fresh:
                     state = "在线(Wi-Fi+蓝牙)"
                 elif wifi_fresh:
@@ -2292,7 +2341,14 @@ class DeskBotApp:
                 else:
                     state = "离线"
 
-                ssid_txt = (rec.get("ssid") or "-") if wifi_fresh else (f"{rec.get('ssid')}(未同网)" if (rec.get("ssid") and not same_net) else (f"{rec.get('ssid')}(断)" if rec.get("ssid") else "-"))
+                if wifi_fresh:
+                    ssid_txt = rec.get("ssid") or "-"
+                elif joined and rec.get("ssid") and not same_net:
+                    ssid_txt = f"{rec.get('ssid')}(未同网)"
+                elif not joined:
+                    ssid_txt = "未连网"
+                else:
+                    ssid_txt = f"{rec.get('ssid')}(断)" if rec.get("ssid") else "-"
                 ip_s = rec.get("ip") or ""
                 ble_s = rec.get("ble_address") or ""
                 if ip_s and ble_s:
@@ -2350,10 +2406,11 @@ class DeskBotApp:
                 elif w_ok:
                     wifi_parts.append(f"{name}[{wf_tag}]")
                 elif b_ok:
-                    if ssid_s and rec.get("ip") and not find_same_subnet_local_ip(rec["ip"]):
+                    joined = bool(rec.get("wifi_joined", False))
+                    if joined and ssid_s and rec.get("ip") and not find_same_subnet_local_ip(rec["ip"]):
                         ble_parts.append(f"{name}(机器人在 {ssid_s}，与电脑不同网)")
-                    elif ssid_s:
-                        ble_parts.append(f"{name}(正在连 {ssid_s} 或待同网)")
+                    elif joined and ssid_s:
+                        ble_parts.append(f"{name}(已连 {ssid_s}，等待同网确认)")
                     else:
                         ble_parts.append(f"{name}(未连Wi-Fi，可直接推送)")
             waiting_wifi = [
@@ -2381,9 +2438,9 @@ class DeskBotApp:
         if getattr(self, "_last_link_key", None) == (text, color):
             return
         self._last_link_key = (text, color)
-        self.root.after(0, lambda: self.lbl_conn.config(text=text, foreground=color))
+        self._post_ui(lambda t=text, c=color: self.lbl_conn.config(text=t, foreground=c))
         if not conn and waiting_wifi:
-            self.root.after(0, lambda: self.lbl_face.config(text="感知状态：未检测到同网 Wi-Fi 或蓝牙连接，请确认机器人已开机..."))
+            self._post_ui(lambda: self.lbl_face.config(text="感知状态：未检测到同网 Wi-Fi 或蓝牙连接，请确认机器人已开机..."))
         self._update_tray_visual((56, 217, 255) if wifi_parts else ((96, 165, 250) if ble_parts else (130, 145, 165)), f"{APP_NAME} - {text}")
 
     def on_ble_state_changed(self, dev_id, connected):
@@ -2397,11 +2454,11 @@ class DeskBotApp:
             if p and (p.get("did") == dev_id or not p.get("did")) and (time.time() - float(p.get("ts", 0)) <= 45.0):
                 p["did"] = dev_id
                 pending_ready = True
-            self.root.after(0, self._save_devices)
+            self._post_ui(self._save_devices)
         self._dev_sig = None
-        self.root.after(0, self._refresh_device_list)
+        self._post_ui(self._refresh_device_list)
         if pending_ready:
-            self.root.after(150, lambda d=dev_id: self._execute_ble_wifi_push(d))
+            self._post_ui(lambda d=dev_id: self._execute_ble_wifi_push(d), delay_ms=150)
 
     def on_ble_seen(self, name, address):
         dev_id = deskbot_key(name, "ble:" + address.replace(":", ""))
@@ -2456,10 +2513,10 @@ class DeskBotApp:
         if log_line:
             self.log(log_line)
         if should_save:
-            self.root.after(0, self._save_devices)
+            self._post_ui(self._save_devices)
         if auto_ble_rec:
             self._maybe_auto_ble(dev_id, auto_ble_rec, auto_ble_reason)
-        self.root.after(0, self._refresh_device_list)
+        self._post_ui(self._refresh_device_list)
 
     def on_robot_seen(self, msg, source_ip, from_udp: bool = True):
         info = robot_from_packet(msg, source_ip)
@@ -2538,16 +2595,19 @@ class DeskBotApp:
 
             if not from_udp:
                 # 仅由蓝牙回报的 IP：不直接标记为同局域网在线，如果电脑确实在同一子网则立刻发 UDP 核实
-                if find_same_subnet_local_ip(info["ip"]):
-                    trigger_udp_probe = True
+                if int(msg.get("wst", 2)) == 2 and info["ip"]:
+                    rec["wifi_joined"] = True
+                    if find_same_subnet_local_ip(info["ip"]):
+                        trigger_udp_probe = True
             else:
                 rec["wifi_last_seen"] = now
+                rec["wifi_joined"] = True
                 rec["paired"] = True
                 if not was_wifi_online:
                     ssid_s = f" ({rec.get('ssid')})" if rec.get("ssid") else ""
                     log_line = f"[Wi-Fi发现] {info['name']}  {info['ip']}{ssid_s}"
 
-                single = (self.conn_mode_var.get() == "single")
+                single = (self._conn_mode_cache == "single")
                 # 当前是否已有至少一台真正在线的 Wi-Fi 连接机器人
                 any_conn_online = any(
                     did in self.devices
@@ -2624,8 +2684,8 @@ class DeskBotApp:
             self._apply_wifi_connections()
 
         if should_save:
-            self.root.after(0, self._save_devices)
-        self.root.after(0, self._refresh_device_list)
+            self._post_ui(self._save_devices)
+        self._post_ui(self._refresh_device_list)
 
     def _selected_device_id(self):
         sel = self.tree_dev.selection()
@@ -2935,7 +2995,7 @@ class DeskBotApp:
             infos = self.disp.get_all_brightness()
             parts = [f"显示器#{m['idx']+1}: {m['cur']}%" if m["ok"] else f"显示器#{m['idx']+1}: 不支持DDC" for m in infos]
             text = "  |  ".join(parts) if parts else "未检测到 DDC/CI 显示器"
-            self.root.after(0, lambda: self.lbl_monitors.config(text=text))
+            self._post_ui(lambda t=text: self.lbl_monitors.config(text=t))
         self._run_async(_work)
 
     @staticmethod
@@ -2983,14 +3043,33 @@ class DeskBotApp:
         wst = msg.get("wst")
         wr = msg.get("wr", 0)
         if wst is not None:
-            wtxt = self._wifi_state_text(int(wst), int(wr))
-            if int(wst) == 2 and ssid:
+            wst_i = int(wst)
+            # 同步机器人真实联网状态：一旦板子未连网(wst!=2，例如在 SETUP 配网页/重连中)，
+            # 立即清掉历史残留 ssid/ip，绝不再误显示“机器人在 SUPERLM 1314”！
+            with self._dev_lock:
+                rec_u = self.devices.get(dev_id)
+                if rec_u is not None:
+                    if wst_i == 2:
+                        rec_u["wifi_joined"] = True
+                        if ssid:
+                            rec_u["ssid"] = ssid
+                        if ip and ip != "0.0.0.0":
+                            rec_u["ip"] = ip
+                    else:
+                        rec_u["wifi_joined"] = False
+                        rec_u["ssid"] = ""
+                        rec_u["wifi_last_seen"] = 0.0
+                        if not ip or ip == "0.0.0.0":
+                            rec_u["ip"] = ""
+            wtxt = self._wifi_state_text(wst_i, int(wr))
+            if wst_i == 2 and ssid:
                 wtxt = f"已连上({ssid})"
             extra += f" | Wi-Fi: {wtxt}"
             cache_k = (dev_id, wtxt)
             if cache_k != getattr(self, "_last_wifi_txt", None):
                 self._last_wifi_txt = cache_k
                 self.log(f"[设备Wi-Fi][{dev_name}] {wtxt}")
+                self._post_ui(self._refresh_device_list)
         wd = msg.get("wd", "")
         if wd and (dev_id, wd) != getattr(self, "_last_wifi_diag", None):
             self._last_wifi_diag = (dev_id, wd)
@@ -3045,16 +3124,16 @@ class DeskBotApp:
             look_txt = f" 注视:{ln}%"
             if not self.primary_id or dev_id == self.primary_id or len(self.wifi_connected_ids) <= 1:
                 self._last_live_gaze = (ln, lp)
-                self.root.after(0, self._update_att_live_label)
+                self._post_ui(self._update_att_live_label)
 
         # 只在主设备或当前单设备时刷新顶部在座栏，避免多机互相覆盖闪烁
         if not self.primary_id or dev_id == self.primary_id or len(self.wifi_connected_ids) <= 1:
             seat_txt = "在座" if (seated or faces > 0) else "离座"
             status_text = f"[{dev_name}] {seat_txt} (人脸:{faces} 占座:{occ}%{look_txt}) | 状态:{evt} | 离开:{away_s}s{extra}" + (f" | {bg_txt}" if bg_txt else "")
-            self.root.after(0, lambda t=status_text: self.lbl_face.config(text=t))
+            self._post_ui(lambda t=status_text: self.lbl_face.config(text=t))
 
-        self.disp.off_mode = self.off_mode_var.get()
-        if self.paused_var.get():
+        self.disp.off_mode = self._off_mode_cache
+        if self._tray_paused:
             return
 
         # 仅已连接的机器人参与控屏（防止未选中的配网蓝牙干扰）
@@ -3070,12 +3149,12 @@ class DeskBotApp:
             if self.disp.is_dimmed or self.disp.is_screen_off:
                 self._run_async(lambda: self.disp.wake_and_restore(f"{dev_name} 检测到正脸回来"))
                 self._update_tray_visual((64, 235, 155), f"{APP_NAME} - 在座")
-                self.root.after(1200, self._refresh_monitors_ui)
+                self._post_ui(self._refresh_monitors_ui, delay_ms=1200)
             return
 
         if time.time() < self.suppress_until:
             return
-        if self.guard_input_var.get() and get_pc_idle_seconds() < 20:
+        if self._guard_input_cache and get_pc_idle_seconds() < 20:
             return
 
         # 多机模式：只要还有另一台已连机器人最近 10 秒内报告在座，绝不调暗/息屏！
@@ -3087,42 +3166,69 @@ class DeskBotApp:
         if evt == "dim":
             if not self.disp.is_dimmed and not self.disp.is_screen_off:
                 self._update_tray_visual((255, 190, 60), f"{APP_NAME} - 离开已调暗")
-                self._run_async(lambda: self.disp.dim_monitors(self.min_bright_var.get()))
-                self.root.after(600, self._refresh_monitors_ui)
+                mb = self._min_bright_cache
+                self._run_async(lambda: self.disp.dim_monitors(mb))
+                self._post_ui(self._refresh_monitors_ui, delay_ms=600)
         elif evt == "off":
             if not self.disp.is_screen_off:
                 self._update_tray_visual((110, 120, 140), f"{APP_NAME} - 离开已息屏")
                 self._run_async(self.disp.turn_off_monitors)
 
     def _push_pc_telemetry(self):
-        cpu = int(psutil.cpu_percent(interval=None)) if HAS_PSUTIL else 0
-        mem = int(psutil.virtual_memory().percent) if HAS_PSUTIL else 0
-        up_kb, dn_kb = 0, 0
-        if HAS_PSUTIL and self.last_net:
-            now_net = psutil.net_io_counters()
-            now_t = time.time()
-            dt = max(0.2, now_t - self.last_net_t)
-            up_kb = int((now_net.bytes_sent - self.last_net.bytes_sent) / 1024 / dt)
-            dn_kb = int((now_net.bytes_recv - self.last_net.bytes_recv) / 1024 / dt)
-            self.last_net = now_net
-            self.last_net_t = now_t
+        dim_s = self._dim_sec_cache
+        off_s = self._off_sec_cache
 
-        self.link.send_json_all({
-            "pc": {
-                "cpu": cpu,
-                "mem": mem,
-                "up": up_kb,
-                "dn": dn_kb,
-                "time": time.strftime("%H:%M"),
-                "date": time.strftime("%m-%d"),
-                "dim_s": int(self.dim_sec_var.get()),
-                "off_s": int(self.off_sec_var.get()),
-            }
-        })
+        def _bg():
+            cpu = int(psutil.cpu_percent(interval=None)) if HAS_PSUTIL else 0
+            mem = int(psutil.virtual_memory().percent) if HAS_PSUTIL else 0
+            up_kb, dn_kb = 0, 0
+            if HAS_PSUTIL and self.last_net:
+                try:
+                    now_net = psutil.net_io_counters()
+                    now_t = time.time()
+                    dt = max(0.2, now_t - self.last_net_t)
+                    up_kb = int((now_net.bytes_sent - self.last_net.bytes_sent) / 1024 / dt)
+                    dn_kb = int((now_net.bytes_recv - self.last_net.bytes_recv) / 1024 / dt)
+                    self.last_net = now_net
+                    self.last_net_t = now_t
+                except Exception:
+                    pass
+            self.link.send_json_all({
+                "pc": {
+                    "cpu": cpu,
+                    "mem": mem,
+                    "up": up_kb,
+                    "dn": dn_kb,
+                    "time": time.strftime("%H:%M"),
+                    "date": time.strftime("%m-%d"),
+                    "dim_s": dim_s,
+                    "off_s": off_s,
+                }
+            })
+
+        self._run_async(_bg)
 
     def _schedule_ticks(self):
-        self._refresh_ai_cfg_cache()
-        self._refresh_device_list()
+        # 1) 在 Tkinter 主线程安全消费所有来自后台线程的 UI 回调（彻底杜绝跨线程死锁“未响应”！）
+        for _ in range(40):
+            try:
+                fn, delay_ms = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if delay_ms > 0:
+                    self.root.after(delay_ms, fn)
+                else:
+                    fn()
+            except Exception:
+                pass
+
+        # 2) 每 3 个 tick (~240ms) 同步缓存与刷新设备列表
+        self._tick_n = getattr(self, "_tick_n", 0) + 1
+        if self._tick_n % 3 == 0:
+            self._refresh_ai_cfg_cache()
+            self._refresh_device_list()
+
         while not self.log_q.empty():
             line = self.log_q.get_nowait()
             self.txt_log.config(state="normal")
@@ -3138,13 +3244,13 @@ class DeskBotApp:
             self.txt_chat.see("end")
             self.txt_chat.config(state="disabled")
 
-        if self.guard_input_var.get() and (self.disp.is_dimmed or self.disp.is_screen_off):
+        if self._guard_input_cache and (self.disp.is_dimmed or self.disp.is_screen_off):
             if get_pc_idle_seconds() < 1.5:
                 self._run_async(lambda: self.disp.wake_and_restore("检测到键盘/鼠标操作"))
                 self._update_tray_visual((56, 217, 255), f"{APP_NAME} - 在座")
                 self.root.after(800, self._refresh_monitors_ui)
 
-        self.root.after(250, self._schedule_ticks)
+        self.root.after(80, self._schedule_ticks)
 
     def start_telemetry_timer(self):
         self._push_pc_telemetry()
