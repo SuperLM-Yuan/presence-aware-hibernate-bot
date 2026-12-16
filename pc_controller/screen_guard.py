@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 公共大脑 — 白名单授权读屏引擎 (Authorized Whitelist Screen Guard)
+Lumo (咯莫) v2.0 公共大脑 — 白名单授权读屏引擎 (Authorized Whitelist Screen Guard)
 
 隐私红线设计：
   1. 默认显式白名单机制：仅允许读取用户勾选/添加的进程（如 微信/QQ/飞书/浏览器/VSCode/记事本）

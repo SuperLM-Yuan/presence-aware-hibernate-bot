@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 — 原生 Windows 桌面应用主入口（WebView2 / pywebview）
+Lumo (咯莫) v2.0 — 原生 Windows 桌面应用主入口（WebView2 / pywebview）
 -------------------------------------------------------------------------
 架构完全对标叮卡 DingDeck：
   - 单个原生 Win32 WebView2 窗口（专属图标、无浏览器外壳、纸感冷骨/深墨双主题）
@@ -290,10 +290,10 @@ def _start_tray(win_holder: dict, quit_cb):
         quit_cb()
 
     menu = pystray.Menu(
-        pystray.MenuItem("打开 Lumo (哦莫) 工作台", _show, default=True),
+        pystray.MenuItem("打开 Lumo (咯莫) 工作台", _show, default=True),
         pystray.MenuItem("退出 Lumo", _quit),
     )
-    tray = pystray.Icon("LumoDesktop", img, "Lumo (哦莫) 桌面伙伴", menu)
+    tray = pystray.Icon("LumoDesktop", img, "Lumo (咯莫) 桌面伙伴", menu)
     threading.Thread(target=tray.run, daemon=True, name="lumo_tray").start()
     return tray
 
@@ -352,7 +352,7 @@ def main():
         icon_ico = ASSETS_DIR / "lumo_icon.ico"
         start_minimized = "--minimized" in sys.argv
         win = webview.create_window(
-            title="Lumo（哦莫）— 个人 AI 桌面伙伴",
+            title="Lumo（咯莫）— 个人 AI 桌面伙伴",
             url=url,
             width=1240,
             height=820,

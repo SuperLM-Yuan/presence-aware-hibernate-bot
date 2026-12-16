@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-构建 Lumo (哦莫) v2.0 原生 Windows 桌面应用 (.exe) — 对标叮卡 DingDeck 打包架构
+构建 Lumo (咯莫) v2.0 原生 Windows 桌面应用 (.exe) — 对标叮卡 DingDeck 打包架构
 --------------------------------------------------------------------------------
 Usage:
     python pc_controller/build_lumo_exe.py

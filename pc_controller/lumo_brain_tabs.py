@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 公共大脑 UI 标签页模块：
+Lumo (咯莫) v2.0 公共大脑 UI 标签页模块：
   1. MemoryStarTab    — 「记忆星图与定时提醒」交互式星图画布 + 提醒管理器
   2. ScreenControlTab — 「授权读屏与双轨控电脑」白名单守卫 + UIA控件扫描 + 双轨指令台 + 安全弹窗
 """
@@ -56,7 +56,7 @@ class MemoryStarTab:
         pad = {"padx": 8, "pady": 5}
 
         # 顶部快速操作栏
-        top = ttk.LabelFrame(self.parent, text="🧠 Lumo (哦莫) 本地记忆星图与语义召回（100% 离线 SQLite，隐私绝不出机）", padding=8)
+        top = ttk.LabelFrame(self.parent, text="🧠 Lumo (咯莫) 本地记忆星图与语义召回（100% 离线 SQLite，隐私绝不出机）", padding=8)
         top.pack(fill="x", **pad)
 
         r1 = ttk.Frame(top)
@@ -210,7 +210,7 @@ class MemoryStarTab:
         if not nodes:
             c.create_text(
                 w // 2, h // 2,
-                text="✨ 记忆星图还是空的\n\n对哦莫说“记住我喜欢喝冰美式”或“10分钟后提醒我喝水”\n点亮你的第一颗记忆星辰！",
+                text="✨ 记忆星图还是空的\n\n对咯莫说“记住我喜欢喝冰美式”或“10分钟后提醒我喝水”\n点亮你的第一颗记忆星辰！",
                 fill="#94a3b8", font=("微软雅黑", 11), justify="center",
             )
             return
@@ -762,9 +762,9 @@ def ask_action_confirm_on_ui(post_ui_fn, action: ControlAction, timeout_sec: flo
         try:
             lvl_txt = "🚨 L3 高风险操作（强制确认）" if action.risk_level == "L3" else "⚠ L2 中风险操作确认"
             ok = messagebox.askyesno(
-                f"Lumo (哦莫) 安全确认 — {action.risk_level}",
+                f"Lumo (咯莫) 安全确认 — {action.risk_level}",
                 f"{lvl_txt}\n\n"
-                f"哦莫请求在电脑上执行：\n  ▶ {action.summary}\n\n"
+                f"咯莫请求在电脑上执行：\n  ▶ {action.summary}\n\n"
                 f"确认允许执行此操作吗？\n（点“否”或关闭窗口将立即拦截）",
             )
             result["ok"] = bool(ok)

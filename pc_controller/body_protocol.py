@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 — 统一身体通信协议 (Protocol v1) 与 BodyBackend 抽象层
+Lumo (咯莫) v2.0 — 统一身体通信协议 (Protocol v1) 与 BodyBackend 抽象层
 
 设计目标：
   让 `pc_controller` 公共大脑无需关心底层硬件形态，通过同一套语义接口驱动三种“身体”：

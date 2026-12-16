@@ -1,6 +1,6 @@
 # Lumo Dock (PhoneBody) — 通用手机本体 + 360° 云台底座（路线二）
 
-> 所属仓库：Lumo（哦莫）Monorepo · 与公共大脑 `../pc_controller/` 及路线一 `../lumo_one/` 共享统一协议 `Protocol v1 (0xA5 0x5A)`。
+> 所属仓库：Lumo（咯莫）Monorepo · 与公共大脑 `../pc_controller/` 及路线一 `../lumo_one/` 共享统一协议 `Protocol v1 (0xA5 0x5A)`。
 
 ## 核心愿景与产品定位
 **面向普通消费者的通用“手机 + 底座”形态**：用户买回我们的通用云台底座，只要在**任意主流安卓手机（Android 9+，手头主力机或家里闲置旧手机均可）**上下载安装 Lumo 手机端 App，把手机放上可调宽度夹具（适配 62~82 mm 机身），插上 USB-C 或开启蓝牙即可自动与底座配对，立刻变身会转头、有表情、懂记忆的桌面 AI 伴侣！

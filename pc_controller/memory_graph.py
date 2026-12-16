@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 公共大脑 — 本地记忆星图 (Memory Graph) + 定时提醒引擎 (Reminder Scheduler)
+Lumo (咯莫) v2.0 公共大脑 — 本地记忆星图 (Memory Graph) + 定时提醒引擎 (Reminder Scheduler)
 
 核心特性：
   1. 100% 本地 SQLite 持久化（pc_controller/lumo_memory.db，已列入 .gitignore，隐私绝不出机）
@@ -92,7 +92,7 @@ def _auto_infer_category(text: str) -> str:
         return "preference"
     if any(k in t for k in ("提醒", "会议", "开会", "截止", "考试", "面试", "航班", "高铁", "ddl", "DDL")):
         return "schedule"
-    if any(k in t for k in ("项目", "代码", "开发", "硬件", "机器人", "Lumo", "哦莫", "论文", "作业", "课程", "模型")):
+    if any(k in t for k in ("项目", "代码", "开发", "硬件", "机器人", "Lumo", "咯莫", "论文", "作业", "课程", "模型")):
         return "project"
     if any(k in t for k in ("朋友", "舍友", "同学", "老师", "爸", "妈", "同事", "老板", "女友", "男友")):
         return "person"
@@ -111,7 +111,7 @@ def _extract_tags(text: str, category: str) -> List[str]:
     # 常见中文主题关键词
     kw_pool = (
         "咖啡", "冰美式", "奶茶", "喝水", "睡觉", "运动", "健身", "快递", "开会", "作业",
-        "论文", "考试", "充电", "电脑", "机器人", "哦莫", "蓝牙", "声纹", "摄像头", "游戏",
+        "论文", "考试", "充电", "电脑", "机器人", "咯莫", "蓝牙", "声纹", "摄像头", "游戏",
         "电影", "音乐", "外卖", "午休", "提醒", "买菜", "打卡", "签到",
     )
     for kw in kw_pool:
@@ -301,7 +301,7 @@ def parse_chinese_reminder(text: str, now_ts: Optional[float] = None) -> Optiona
     # 提取事件正文
     content = raw
     for pat in (
-        r"^(?:请|帮我|麻烦|能不能|记得|哦莫|小智|lumo)[，,\s]*",
+        r"^(?:请|帮我|麻烦|能不能|记得|咯莫|小智|lumo)[，,\s]*",
         r"(?:每天|每日|每周|每星期|今天|明天|后天|今晚|明早|明晚|凌晨|早上|早晨|上午|中午|下午|傍晚|晚上)",
         r"(?:提醒我|定个闹钟|设个提醒|设一个提醒|叫我|倒计时)",
     ):
@@ -326,7 +326,7 @@ def parse_chinese_memory_save(text: str) -> Optional[str]:
     if parse_chinese_reminder(raw) is not None:
         return None
     patterns = (
-        r"^(?:请|帮我|麻烦|哦莫|小智|lumo)?[，,\s]*(?:记住|记一下|帮我记一下|帮我记住|记录一下|备忘一下)[：:，,\s]*(.+)$",
+        r"^(?:请|帮我|麻烦|咯莫|小智|lumo)?[，,\s]*(?:记住|记一下|帮我记一下|帮我记住|记录一下|备忘一下)[：:，,\s]*(.+)$",
     )
     for pat in patterns:
         m = re.match(pat, raw, flags=re.IGNORECASE)

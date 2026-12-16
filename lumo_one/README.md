@@ -1,6 +1,6 @@
 # Lumo One — 一体双模 AI 桌面机器人（路线一）
 
-> 所属仓库：Lumo（哦莫）Monorepo · 与公共大脑 `../pc_controller/` 及路线二 `../lumo_dock/` 共享统一协议 `Protocol v1 (0xA5 0x5A)`。
+> 所属仓库：Lumo（咯莫）Monorepo · 与公共大脑 `../pc_controller/` 及路线二 `../lumo_dock/` 共享统一协议 `Protocol v1 (0xA5 0x5A)`。
 
 ## 核心定位
 单机一体形态，基于 **Orange Pi 5 Plus (RK3588)** + 内置前脸 **MIPI-CSI 自动对焦镜头** + **Seeed reSpeaker Lite (XMOS XU316)** + **已过 SRRC/FCC/CE 认证无线模组 (Intel AX210/AP6275P & ESP32-C3/S3)** + **双轮静音微动底盘**：

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 公共大脑 — 环境读屏感知器 (AmbientScreenObserver)
+Lumo (咯莫) v2.0 公共大脑 — 环境读屏感知器 (AmbientScreenObserver)
 --------------------------------------------------------------------
 四级漏斗感知管线（低耗、隐私优先、零重复废话、面向未来有线/无线双通道）：
   Stage 1 · 隐私门控 + 停留防抖 + 画面感知哈希去重（本地 0ms，拦掉 >90% 废帧）
@@ -621,7 +621,7 @@ class AmbientScreenObserver:
         title = (win.title or "").lower()
         if proc == "lumo.exe":
             return True
-        if "lumo（哦莫）" in title or "lumo (哦莫)" in title or "deskbot-s3" in title:
+        if "lumo（咯莫）" in title or "lumo (咯莫)" in title or "deskbot-s3" in title:
             return True
         return False
 
@@ -1079,7 +1079,7 @@ class AmbientScreenObserver:
         now = datetime.datetime.now()
         now_str = f"{now.strftime('%Y-%m-%d %H:%M')} ({_WEEKDAY_CN[now.weekday()]})"
         sys_prompt = (
-            "你是 Lumo（哦莫）的后台环境读屏记忆引擎。你将收到用户授权窗口中最新出现的文字（已脱敏）。\n"
+            "你是 Lumo（咯莫）的后台环境读屏记忆引擎。你将收到用户授权窗口中最新出现的文字（已脱敏）。\n"
             "请判断其中是否包含**真正值得长期记住的事实/文档要点**，或**明确带有时间点的日程/会议/截止日期(DDL)/待办任务**。\n"
             "严格原则：\n"
             "1. 闲聊、表情包、界面菜单词、代码语法碎片、无明确价值的普通浏览 -> 返回 {\"worth\": false}。\n"
@@ -1171,7 +1171,7 @@ class AmbientScreenObserver:
         ) if existing_lines else ""
 
         sys_prompt = (
-            "你是 Lumo（哦莫）的多模态视觉环境读屏引擎。你将看到一张用户授权窗口的完整截图。\n"
+            "你是 Lumo（咯莫）的多模态视觉环境读屏引擎。你将看到一张用户授权窗口的完整截图。\n"
             "请结合**完整页面排版与上下文**精准判断是否有值得沉淀的长期记忆，或明确带时间点的日程/会议/DDL/待办：\n"
             "【核心视觉判断准则】\n"
             "1. **聊天软件（微信/QQ/飞书/钉钉）**：\n"

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lumo (哦莫) v2.0 现代桌面应用统一后台服务层 (Headless Backend Service)
+Lumo (咯莫) v2.0 现代桌面应用统一后台服务层 (Headless Backend Service)
 --------------------------------------------------------------------
 100% 复用既有核心模块（TriLinkManager / AiVoiceGateway / MemoryGraphStore /
 WhitelistScreenGuard / DualTrackComputerController / DisplayController），
@@ -189,7 +189,7 @@ class HeadlessDisplayController(DisplayController):
 
 
 class LumoBackendService:
-    """Lumo (哦莫) v2.0 现代桌面应用统一后端服务。"""
+    """Lumo (咯莫) v2.0 现代桌面应用统一后端服务。"""
 
     def __init__(self, on_tray_state: Optional[Callable[[Tuple[int, int, int], str], None]] = None):
         self.on_tray_state = on_tray_state or (lambda _c, _t: None)
@@ -1130,7 +1130,7 @@ class LumoBackendService:
         return {"ok": True}
 
     def test_tts(self) -> Dict[str, Any]:
-        self.ai.test_tts_async("你好呀，我是你的桌面伙伴哦莫，声音听起来还自然吗？")
+        self.ai.test_tts_async("你好呀，我是你的桌面伙伴咯莫，声音听起来还自然吗？")
         return {"ok": True}
 
     def trigger_snapshot(self) -> Dict[str, Any]:
@@ -1290,7 +1290,7 @@ class LumoBackendService:
     def _on_reminder_due(self, item):
         self.ai.announce_reminder(item.content)
         self._emit("memory_changed", {})
-        self._emit("toast", {"title": "⏰ 哦莫定时提醒", "message": item.content, "level": "orange"})
+        self._emit("toast", {"title": "⏰ 咯莫定时提醒", "message": item.content, "level": "orange"})
 
     # ---------------- 读屏、控电脑与 WebView 安全确认弹窗 ----------------
     def _ask_confirm_via_webview(self, action: ControlAction, timeout_sec: float = 25.0) -> bool:
