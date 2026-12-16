@@ -6,7 +6,7 @@ DeskBot-S3 Phase 2 — PC AI Voice & HD Vision Gateway
   - 本地 faster-whisper 语音识别 + 自定义唤醒词 + 18秒免唤醒连续追问
   - 智能视觉意图识别 -> 按需向小板请求 800x600 (SVGA) 高清硬件 JPEG 照片
   - 支持多后端：本地 Ollama (RTX 5070 Ti 飞速) / 智谱 GLM-4V / 通义 Qwen-VL / 豆包 / Gemini / 自定义 OpenAI API
-  - edge-tts 免费高质量中文语音合成 + miniaudio 内存解码 -> 流式下发到小板 I2S 扬声器播放
+  - 多供应商可插拔 TTS（预留 Lumo 官方语音云 / 通义 Qwen-TTS / 豆包 TTS / OpenAI 兼容 / 本地离线 Kokoro v1.1-zh 保底）-> 16kHz PCM 流式下发到小板 I2S 扬声器播放
 """
 
 import asyncio
@@ -97,12 +97,18 @@ def _prepare_cuda_dlls():
 
 _CUDA_DLL_DIRS = _prepare_cuda_dlls()
 
-try:
-    import edge_tts
-    import miniaudio
-    HAS_TTS = True
-except ImportError:
-    HAS_TTS = False
+from tts_manager import (
+    DEFAULT_TTS_PROVIDER,
+    HAS_TTS,
+    TTS_PROVIDERS,
+    TTS_PROVIDER_DEFAULTS,
+    TTS_VOICES,
+    UnifiedTTSManager,
+    get_provider_defaults,
+    get_provider_voices,
+    provider_id_to_label,
+    provider_label_to_id,
+)
 
 try:
     from faster_whisper import WhisperModel
@@ -344,13 +350,7 @@ AI_PRESETS = {
     },
 }
 
-TTS_VOICES = [
-    ("zh-CN-XiaoxiaoNeural", "晓晓 (温柔自然女声)"),
-    ("zh-CN-YunxiNeural", "云希 (阳光青年男声)"),
-    ("zh-CN-XiaoyiNeural", "晓伊 (活泼少女)"),
-    ("zh-CN-YunjianNeural", "云健 (磁性播音男声)"),
-    ("zh-CN-liaoning-XiaobeiNeural", "晓北 (东北幽默女声)"),
-]
+# TTS 音色列表由 kokoro_tts.KOKORO_VOICES（Apache 2.0 本地离线可商用）提供并重导出为 TTS_VOICES
 
 # 视觉意图关键词：只用"明确表达要看"的短语。
 # 之前为了召回率写得太宽泛（"这个""什么""看""东西"），
@@ -520,17 +520,18 @@ class AiVoiceGateway:
 
         self._history = []      # 共享对话上下文
         self._last_chat_t = 0.0
-        self._tts_cache = {}    # (voice, text) -> mp3_bytes（声纹引导等固定短语 0ms 零等待播报）
+        self._tts_cache = {}    # (voice, text) -> (pcm_bytes, audio_dur)（声纹引导等固定短语 0ms 零等待播报）
         self._followup_until = {}  # ip -> timestamp
         self._busy = False
 
         self.last_jpg_path = os.path.join(APP_DIR, "latest_snap.jpg")
 
-        # v1.0.2: 声纹引擎 + 多模态自然对话感知引擎
+        # v1.0.2+: 声纹引擎 + 多模态自然对话感知引擎 + 多供应商统一 TTS 引擎（官方预留/Qwen/豆包/OpenAI/Kokoro保底）
         from voiceprint import VoiceprintEngine
         from natural_attention import NaturalAttentionEngine
         self.voiceprint = VoiceprintEngine(log_cb=self.log)
         self.attention = NaturalAttentionEngine()
+        self.tts_mgr = UnifiedTTSManager(log_cb=self.log)
 
     def update_gaze_from_heartbeat(self, ip: str, look_now: int, look_peak: int, face_cnt: int, face_area: int):
         self.attention.update_heartbeat_gaze(ip, look_now, look_peak, face_cnt, face_area)
@@ -555,29 +556,52 @@ class AiVoiceGateway:
         if not HAS_TTS:
             return
         cfg = self.get_cfg()
-        voice = cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")
+        pid = cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
+        voice = cfg.get("tts_voice", TTS_VOICES[0][0])
+        vol = float(cfg.get("tts_volume", 0.85))
         phrases = ("很好，请说下一句。", "很好，最后一句。", "太棒了，主人声纹录入完成！")
 
         def _warm():
             for p in phrases:
-                key = (voice, p)
+                key = (pid, voice, round(vol, 2), p)
                 if key in self._tts_cache:
                     continue
                 try:
-                    async def _s(txt=p):
-                        comm = edge_tts.Communicate(txt, voice=voice)
-                        chunks = []
-                        async for item in comm.stream():
-                            if item["type"] == "audio":
-                                chunks.append(item["data"])
-                        return b"".join(chunks)
-                    mp3 = asyncio.run(_s())
-                    if mp3:
-                        self._tts_cache[key] = mp3
+                    pcm, _dt, dur, _used = self.tts_mgr.synthesize_pcm16(p, cfg, voice_override=voice, volume_override=vol)
+                    if pcm:
+                        self._tts_cache[key] = (pcm, dur, _used)
                 except Exception:
                     pass
 
         threading.Thread(target=_warm, daemon=True, name="tts_prewarm").start()
+
+    def test_tts_async(self, sample_text: str = "你好呀，我是哦莫，很高兴认识你！", target_ip: str = ""):
+        """测试当前选中的 TTS 供应商与音色：把实际命中的供应商/报错原因直接显示在对话记录里。"""
+        def _run():
+            cfg = self.get_cfg()
+            c = self._get_conn(target_ip)
+            try:
+                pcm, dt, dur, used = self.tts_mgr.synthesize_pcm16(sample_text, cfg)
+                if self.tts_mgr.last_error:
+                    msg = f"TTS 试听降级为 {used}（原供应商报错：{self.tts_mgr.last_error}）"
+                    self.log(f"[TTS测试] {msg}")
+                    self.on_chat("sys", msg)
+                else:
+                    msg = f"TTS 试听成功：{used}（{dur:.1f}s，耗时 {dt:.2f}s）"
+                    self.log(f"[TTS测试] {msg}")
+                    self.on_chat("sys", msg)
+                if c and c.connected and pcm:
+                    # 放入短缓存后直接播报，避免重复合成一次
+                    pid = cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
+                    voice = cfg.get("tts_voice", TTS_VOICES[0][0])
+                    vol = float(cfg.get("tts_volume", 0.85))
+                    self._tts_cache[(pid, voice, round(vol, 2), sample_text)] = (pcm, dur, used)
+                    self._enqueue_tts(c.ip, sample_text, cfg, post_state=AI_ST_IDLE)
+            except Exception as e:
+                self.log(f"[TTS测试] 合成失败: {e}")
+                self.on_chat("sys", f"TTS 试听失败: {e}")
+
+        threading.Thread(target=_run, daemon=True, name="tts_test").start()
 
     def _get_conn(self, ip: str = ""):
         with self._conns_lock:
@@ -672,6 +696,8 @@ class AiVoiceGateway:
             self._ensure_asr(size)
             self.log(f"[ASR] 预加载完成（{size}，{time.time() - t0:.1f}s），现在可以直接说话")
             self._refresh_status()
+            if HAS_TTS and cfg.get("tts_provider", DEFAULT_TTS_PROVIDER) in ("kokoro_local", "lumo_official"):
+                self.tts_mgr.prewarm_local_async()
         except Exception as e:
             self.log(f"[ASR] 预加载失败: {str(e)[:120]}")
 
@@ -1213,10 +1239,10 @@ class AiVoiceGateway:
                 self._history = self._history[-12:]
         return reply
 
-    # ---------------- edge-tts + miniaudio -> 下发小板扬声器 ----------------
+    # ---------------- 多供应商统一 TTS -> 下发小板扬声器 ----------------
     def _speak_to_board(self, ip: str, text: str, voice: str, volume: float = 0.85, post_state: int = AI_ST_IDLE):
         if not HAS_TTS:
-            self.log("[TTS] 未安装 edge-tts 或 miniaudio，跳过语音播报")
+            self.log("[TTS] 语音合成模块未就绪，跳过语音播报")
             return
         c = self._get_conn(ip)
         if not c or not c.connected:
@@ -1225,42 +1251,26 @@ class AiVoiceGateway:
         if not spoken:
             return
 
-        cache_key = (voice, spoken)
-        mp3_bytes = self._tts_cache.get(cache_key)
-        if mp3_bytes:
-            self.log(f"[TTS][{c.name}] 命中预合成缓存 {len(mp3_bytes) / 1024:.1f}KB (0.0s)")
-        else:
-            async def _synth_mp3():
-                comm = edge_tts.Communicate(spoken, voice=voice)
-                chunks = []
-                async for item in comm.stream():
-                    if item["type"] == "audio":
-                        chunks.append(item["data"])
-                return b"".join(chunks)
-
-            t_syn = time.time()
-            mp3_bytes = asyncio.run(_synth_mp3())
-            if not mp3_bytes:
-                self.log("[TTS] edge-tts 返回空音频，未下发")
-                return
-            self.log(f"[TTS][{c.name}] 合成完成 {len(mp3_bytes) / 1024:.1f}KB / {time.time() - t_syn:.1f}s")
-            if len(spoken) <= 18 and len(self._tts_cache) < 24:
-                self._tts_cache[cache_key] = mp3_bytes
-
-        decoded = miniaudio.decode(
-            mp3_bytes,
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=16000,
-        )
-        samples = decoded.samples  # array('h')
+        cfg = self.get_cfg()
+        pid = cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
         vol = max(0.1, min(1.5, float(volume)))
-        if abs(vol - 1.0) > 0.02:
-            for i in range(len(samples)):
-                v = int(samples[i] * vol)
-                samples[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        cache_key = (pid, voice, round(vol, 2), spoken)
+        cached = self._tts_cache.get(cache_key)
+        if cached:
+            pcm, audio_dur, used_lbl = cached
+            self.log(f"[TTS][{c.name}] 命中预合成缓存({used_lbl}) {len(pcm) / 1024:.1f}KB (0.0s)")
+        else:
+            pcm, synth_dt, audio_dur, used_lbl = self.tts_mgr.synthesize_pcm16(
+                spoken, cfg, voice_override=voice, volume_override=vol
+            )
+            if not pcm:
+                self.log("[TTS] 语音合成返回空音频，未下发")
+                return
+            rtf = synth_dt / max(0.05, audio_dur)
+            self.log(f"[TTS][{c.name}] {used_lbl} 合成完成 {audio_dur:.1f}s / 耗时 {synth_dt:.2f}s (RTF={rtf:.2f})")
+            if len(spoken) <= 18 and len(self._tts_cache) < 24:
+                self._tts_cache[cache_key] = (pcm, audio_dur, used_lbl)
 
-        pcm = samples.tobytes()
         audio_dur = len(pcm) / 32000.0
         c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=4.0)
         chunk_size = 4096  # 128ms @ 16kHz 16-bit mono，全速灌入板端 384KB(12秒) PSRAM 播放缓冲，彻底杜绝 Wi-Fi 抖动跳音/电音！
@@ -1313,7 +1323,7 @@ class AiVoiceGateway:
             self._tts_q.put_nowait((
                 ip,
                 text,
-                cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural"),
+                cfg.get("tts_voice", TTS_VOICES[0][0]),
                 float(cfg.get("tts_volume", 0.85)),
                 post_state,
             ))
@@ -1603,7 +1613,7 @@ class AiVoiceGateway:
         if speak and c and c.connected:
             try:
                 self._tts_q.put_nowait((ip, reply,
-                                        cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural"),
+                                        cfg.get("tts_voice", TTS_VOICES[0][0]),
                                         float(cfg.get("tts_volume", 0.85))))
             except queue.Full:
                 self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
