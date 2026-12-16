@@ -446,6 +446,8 @@ class _RobotVoiceConn:
         self.last_diag_t = 0.0
         self.has_pong = False
         self.last_rx_t = 0.0
+        self.in_speech = False
+        self.last_mic_rx_t = 0.0
 
     def close(self):
         s = self.sock
@@ -511,8 +513,9 @@ class AiVoiceGateway:
         self._conns = {}        # ip -> _RobotVoiceConn
         self.device_ip = ""     # 当前主目标 IP（兼容旧接口与手动提问默认目标）
 
-        self._audio_q = queue.Queue(maxsize=6)  # items: (ip, name, pcm_bytes, gaze_snap)
-        self._tts_q = queue.Queue(maxsize=4)    # items: (ip, text, voice, vol, post_state)
+        self._audio_q = queue.Queue(maxsize=6)  # items: (ip, name, pcm_bytes, gaze_snap, seg_start_t)
+        self._tts_q = queue.Queue(maxsize=4)    # items: (ip, text, voice, vol, post_state, gen)
+        self._turn_gen = 0                      # 对话轮次号：淘汰积压的过期回复，杜绝“慢两拍答非所问”
         self._asr_model = None
         self._asr_model_name = ""
         self._asr_lock = threading.Lock()
@@ -672,19 +675,34 @@ class AiVoiceGateway:
         self._refresh_status()
 
     def _tts_worker(self):
-        """独立线程播报，避免'播完才能处理下一句'。"""
+        """独立线程播报，配合 _turn_gen 最新优先淘汰，绝不堆叠过期回复导致慢两拍。"""
         while self.running:
             try:
                 item = self._tts_q.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if len(item) == 5:
+            # 若队列里还有更新的待播回复，直接跳到最新一条
+            while True:
+                try:
+                    newer = self._tts_q.get_nowait()
+                    self.log("[TTS] 跳过已过期的排队旧回复，切到最新回答")
+                    item = newer
+                except queue.Empty:
+                    break
+            if len(item) == 6:
+                ip, text, voice, vol, post_state, gen = item
+            elif len(item) == 5:
                 ip, text, voice, vol, post_state = item
+                gen = self._turn_gen
             else:
                 ip, text, voice, vol = item
                 post_state = AI_ST_IDLE
+                gen = self._turn_gen
+            if gen < self._turn_gen:
+                self.log(f"[TTS] 丢弃过期旧回复（gen={gen} < {self._turn_gen}）: {text[:18]}")
+                continue
             try:
-                self._speak_to_board(ip, text, voice=voice, volume=vol, post_state=post_state)
+                self._speak_to_board(ip, text, voice=voice, volume=vol, post_state=post_state, gen=gen)
             except Exception as e:
                 self.log(f"[TTS] 语音合成/播放失败: {str(e)[:120]}")
                 self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
@@ -938,6 +956,8 @@ class AiVoiceGateway:
                             mic_buf.extend(payload)
                         c.mic_bytes += len(payload)
                         nowt = time.time()
+                        c.in_speech = True
+                        c.last_mic_rx_t = nowt
                         if self.voiceprint.is_enrolling() and mic_start_t >= self.voiceprint.enroll_accept_after() and (nowt - getattr(c, "_vp_ui_t", 0.0) >= 0.25):
                             c._vp_ui_t = nowt
                             self.voiceprint.notify_stage("recording", f"{len(mic_buf) / 32000.0:.1f}s")
@@ -947,6 +967,7 @@ class AiVoiceGateway:
                             c.mic_bytes = 0
                             c.mic_log_t = nowt
                     elif pkt_type == PKT_MIC_END:
+                        c.in_speech = False
                         dur = len(mic_buf) / 32000.0
                         seg_start_t = mic_start_t or (time.time() - dur)
                         gaze_snap = None
@@ -1234,7 +1255,7 @@ class AiVoiceGateway:
         body = {
             "model": model,
             "messages": messages,
-            "max_tokens": 95,
+            "max_tokens": 145 if ("多句统一回复" in extra_system) else 95,
             "temperature": 0.45 if extra_system else 0.6,
         }
 
@@ -1271,7 +1292,8 @@ class AiVoiceGateway:
         return reply
 
     # ---------------- 多供应商统一 TTS -> 下发小板扬声器 ----------------
-    def _speak_to_board(self, ip: str, text: str, voice: str, volume: float = 0.85, post_state: int = AI_ST_IDLE):
+    def _speak_to_board(self, ip: str, text: str, voice: str, volume: float = 0.85,
+                        post_state: int = AI_ST_IDLE, gen: int = 0):
         if not HAS_TTS:
             self.log("[TTS] 语音合成模块未就绪，跳过语音播报")
             return
@@ -1302,6 +1324,11 @@ class AiVoiceGateway:
             if len(spoken) <= 18 and len(self._tts_cache) < 24:
                 self._tts_cache[cache_key] = (pcm, audio_dur, used_lbl)
 
+        # 云端合成期间用户如果已经说了更新的话，直接丢弃这条旧音频，绝不慢两拍补播！
+        if gen and gen < self._turn_gen and not self.voiceprint.is_enrolling():
+            self.log(f"[TTS][{c.name}] 合成期间已有更新对话（gen={gen} < {self._turn_gen}），跳过过时播报")
+            return
+
         audio_dur = len(pcm) / 32000.0
         c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=4.0)
         chunk_size = 4096  # 128ms @ 16kHz 16-bit mono，全速灌入板端 384KB(12秒) PSRAM 播放缓冲，彻底杜绝 Wi-Fi 抖动跳音/电音！
@@ -1329,12 +1356,14 @@ class AiVoiceGateway:
             return
         c.send_packet(PKT_SPK_END, b"", send_timeout=4.0)
         c.send_packet(PKT_AI_STATE, bytes([post_state]), send_timeout=3.0)
-        # 等待板端从 PSRAM 播完实际时长再释放 TTS 队列（防止下一条播报重叠，并在声纹向导播完瞬间精准点亮绿灯）
-        rem_play = audio_dur + 0.30 - (time.time() - t_start)
+        # 等待板端从 PSRAM 播完实际时长再释放 TTS 队列（声纹向导期严格等完；日常对话若有更新轮次则提前释放）
+        rem_play = audio_dur + 0.25 - (time.time() - t_start)
         if rem_play > 0:
             end_wait = time.time() + rem_play
             while time.time() < end_wait and c.connected and not c.stop_flag:
-                time.sleep(min(0.1, end_wait - time.time()))
+                if gen and gen < self._turn_gen and not self.voiceprint.is_enrolling():
+                    break
+                time.sleep(min(0.08, end_wait - time.time()))
         if self.voiceprint.is_enrolling():
             self.voiceprint.bump_enroll_gate(0.15)
             self.voiceprint.notify_stage("ready", "")
@@ -1350,6 +1379,18 @@ class AiVoiceGateway:
         c = self._get_conn(ip)
         if not c or not c.connected:
             return
+        self._turn_gen += 1
+        gen = self._turn_gen
+        # 清空尚未开始播报的旧回复，确保永远只说最新这一句（不再慢两拍！）
+        dropped = 0
+        while True:
+            try:
+                self._tts_q.get_nowait()
+                dropped += 1
+            except queue.Empty:
+                break
+        if dropped:
+            self.log(f"[TTS] 已覆盖丢弃 {dropped} 条积压旧回复")
         try:
             self._tts_q.put_nowait((
                 ip,
@@ -1357,9 +1398,111 @@ class AiVoiceGateway:
                 cfg.get("tts_voice", TTS_VOICES[0][0]),
                 float(cfg.get("tts_volume", 0.85)),
                 post_state,
+                gen,
             ))
         except queue.Full:
             self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
+
+    def _is_conn_speaking(self, ip: str) -> bool:
+        c = self._get_conn(ip)
+        return bool(c and c.connected and c.in_speech and (time.time() - c.last_mic_rx_t) < 1.5)
+
+    @staticmethod
+    def _unpack_audio_item(item):
+        if len(item) == 5:
+            return item[0], item[1], item[2], item[3], item[4]
+        if len(item) == 4:
+            return item[0], item[1], item[2], item[3], time.time()
+        return item[0], item[1], item[2], None, time.time()
+
+    @staticmethod
+    def _merge_gaze(g1, g2):
+        if g1 is None or not getattr(g1, "valid", False):
+            return g2
+        if g2 is None or not getattr(g2, "valid", False):
+            return g1
+        return g2 if g2.best_look >= g1.best_look else g1
+
+    def _coalesce_utterance(self, first_text: str, ip: str, name: str,
+                            first_pcm: bytes, first_gaze, cfg: dict):
+        """话痨多句聚合（Turn-End Debounce）：
+        用户连续说多句话时，不急着抢话、也不丢弃前几句；等用户自然停顿后，
+        将所有有效分句按顺序拼接为一轮完整发言，统一总结回复！
+        """
+        texts = [first_text.strip()]
+        pcm_chunks = [first_pcm]
+        best_gaze = first_gaze
+        asr_model = cfg.get("asr_model", "base")
+
+        # 快捷控电脑短指令（如“打开微信”“调大音量”）且当前没在继续说话 -> 仅等 0.30s 快速响应；
+        # 正常聊天/倾诉 -> 等待 1.35s 停顿窗，期间只要用户继续开口就自动延长合并！
+        is_quick_cmd = False
+        try:
+            from computer_use import parse_natural_computer_command
+            if len(first_text) <= 10 and parse_natural_computer_command(first_text) is not None:
+                is_quick_cmd = True
+        except Exception:
+            pass
+
+        quiet_window = 0.30 if is_quick_cmd else 1.35
+        max_segs = 6
+        turn_deadline = time.time() + 20.0
+        last_activity = time.time()
+
+        while self.running and len(texts) < max_segs and time.time() < turn_deadline:
+            # 1) 优先消费队列里已经到达的同设备后续语音段（不丢弃，全部识别合并！）
+            got_more = False
+            try:
+                nxt = self._audio_q.get_nowait()
+            except queue.Empty:
+                nxt = None
+
+            if nxt is not None:
+                n_ip, n_name, n_pcm, n_gaze, _n_st = self._unpack_audio_item(nxt)
+                if n_ip != ip:
+                    # 不同机器人放回队列末尾
+                    try:
+                        self._audio_q.put_nowait(nxt)
+                    except queue.Full:
+                        pass
+                else:
+                    got_more = True
+                    best_gaze = self._merge_gaze(best_gaze, n_gaze)
+                    t0 = time.time()
+                    t_sub = self._transcribe_pcm(n_pcm, asr_model)
+                    dt_sub = time.time() - t0
+                    norm_sub = re.sub(r"[\s，。！？,.!?、]+", "", t_sub or "")
+                    if norm_sub and not any(h in norm_sub for h in ASR_HALLUCINATIONS):
+                        self.log(f"[ASR][{n_name}] ({dt_sub:.1f}s) 续听合并: {t_sub}")
+                        texts.append(t_sub.strip())
+                        if sum(len(x) for x in pcm_chunks) < 16000 * 2 * 10:
+                            pcm_chunks.append(n_pcm)
+                        quiet_window = 1.35  # 确认用户在连说，切回完整停顿窗
+                        last_activity = time.time()
+                    else:
+                        self.log(f"[ASR][{n_name}] ({dt_sub:.1f}s) 忽略续听杂音/幻觉")
+                    continue
+
+            # 2) 板端麦克风此刻正在持续收音（用户正说到下一句！）-> 耐心等说完再切
+            if self._is_conn_speaking(ip):
+                last_activity = time.time()
+                quiet_window = 1.35
+                time.sleep(0.06)
+                continue
+
+            # 3) 安静时长达到停顿窗口 -> 结束本轮收集
+            if (time.time() - last_activity) >= quiet_window:
+                break
+            time.sleep(0.06)
+
+        if len(texts) == 1:
+            return texts[0], pcm_chunks[0], best_gaze, 1
+
+        cleaned = [t.rstrip("。！？!?.,，、 ") for t in texts if t.strip()]
+        merged_text = "，".join(cleaned) + "。"
+        merged_pcm = b"".join(pcm_chunks)
+        self.log(f"[多句聚合][{name}] 已自动合并你连续说的 {len(cleaned)} 句话，准备统一总结回复: {merged_text}")
+        return merged_text, merged_pcm, best_gaze, len(cleaned)
 
     # ---------------- 语音与手动提问统一处理流水线 ----------------
     def _worker_loop(self):
@@ -1370,15 +1513,7 @@ class AiVoiceGateway:
             except queue.Empty:
                 continue
 
-            if len(item) == 5:
-                ip, name, pcm_bytes, gaze_snap, seg_start_t = item
-            elif len(item) == 4:
-                ip, name, pcm_bytes, gaze_snap = item
-                seg_start_t = time.time()
-            else:
-                ip, name, pcm_bytes = item
-                gaze_snap = None
-                seg_start_t = time.time()
+            ip, name, pcm_bytes, gaze_snap, seg_start_t = self._unpack_audio_item(item)
 
             cfg = self.get_cfg()
             if not cfg.get("ai_enabled", True) and not self.voiceprint.is_enrolling():
@@ -1441,6 +1576,16 @@ class AiVoiceGateway:
                 if not norm or any(h in norm for h in ASR_HALLUCINATIONS):
                     self.log(f"[ASR][{name}] 忽略疑似 Whisper 幻觉: {text}")
                     continue
+
+                # 话痨多句聚合：等用户说完并自然停顿，再将连续多句话合并为一轮统一总结回复
+                text, pcm_bytes, gaze_snap, seg_cnt = self._coalesce_utterance(
+                    text, ip, name, pcm_bytes, gaze_snap, cfg
+                )
+                multi_hint = (
+                    f"【多句统一回复提示】主人刚刚一口气连续说了 {seg_cnt} 句话，请你完整理解所有要点，"
+                    "用自然亲切的一段话（不超过60字）做一次整体回应与总结，不要遗漏重点。"
+                    if seg_cnt >= 2 else ""
+                )
 
                 dialog_mode = str(cfg.get("dialog_mode") or ("free_talk" if cfg.get("free_talk") else "wake_word"))
                 vp_enabled = bool(cfg.get("vp_strict_owner", False))
@@ -1510,16 +1655,17 @@ class AiVoiceGateway:
                     if dec.action == "RESPOND":
                         self.log(f"[自然感知][{name}] 直接响应: {dec.reason}")
                         need_cam = self._needs_vision(dec.query)
-                        self._process_query(dec.query, with_photo=need_cam, speak=True, target_ip=ip, target_name=name)
+                        self._process_query(dec.query, with_photo=need_cam, speak=True, target_ip=ip, target_name=name, extra_hint=multi_hint)
                         self.attention.mark_replied(ip)
                         continue
                     if dec.action == "JUDGE_AND_REPLY":
                         # 单次融合 LLM 裁判 + 回复（不提前闪紫灯 THINKING，判 IGNORE 时屏幕保持安静！）
                         self.log(f"[自然感知][{name}] {dec.reason}")
                         t_llm = time.time()
+                        judge_sys = dec.prompt_context + ("\n\n" + multi_hint if multi_hint else "")
                         raw_out = self._call_llm(
                             text, b"", cfg,
-                            extra_system=dec.prompt_context,
+                            extra_system=judge_sys,
                             save_history=False,
                         )
                         verdict, body = parse_multimodal_llm_output(raw_out)
@@ -1551,7 +1697,7 @@ class AiVoiceGateway:
                             self._enqueue_tts(ip, reply_v2, cfg, post_state=AI_ST_IDLE)
                         elif self._needs_vision(text) or screen_sys_v2:
                             # 需要拍照识物或授权读屏：走标准流程
-                            self._process_query(text, with_photo=self._needs_vision(text), speak=True, target_ip=ip, target_name=name)
+                            self._process_query(text, with_photo=self._needs_vision(text), speak=True, target_ip=ip, target_name=name, extra_hint=multi_hint)
                         else:
                             reply = body or raw_out
                             self._history.append({"role": "user", "content": text})
@@ -1589,7 +1735,7 @@ class AiVoiceGateway:
                     continue
 
                 need_cam = self._needs_vision(query)
-                self._process_query(query, with_photo=need_cam, speak=True, target_ip=ip, target_name=name)
+                self._process_query(query, with_photo=need_cam, speak=True, target_ip=ip, target_name=name, extra_hint=multi_hint)
                 self.attention.mark_replied(ip)
             except Exception as e:
                 self.log(f"[AI语音][{name}] 处理异常: {e}")
@@ -1672,7 +1818,7 @@ class AiVoiceGateway:
 
         return False, "", "", b""
 
-    def _process_query(self, query: str, with_photo: bool, speak: bool, target_ip: str = "", target_name: str = ""):
+    def _process_query(self, query: str, with_photo: bool, speak: bool, target_ip: str = "", target_name: str = "", extra_hint: str = ""):
         cfg = self.get_cfg()
         c = self._get_conn(target_ip)
         ip = c.ip if c else target_ip
@@ -1710,19 +1856,15 @@ class AiVoiceGateway:
         tag = " [授权读屏]" if screen_sys else (" [附照片]" if jpg_bytes else "")
         self.on_chat("user", f"{prefix}{query}{tag}")
 
+        combined_sys = "\n\n".join(x for x in (screen_sys, extra_hint) if x)
         t0 = time.time()
-        reply = self._call_llm(query, jpg_bytes, cfg, extra_system=screen_sys)
+        reply = self._call_llm(query, jpg_bytes, cfg, extra_system=combined_sys)
         dt = time.time() - t0
         self.log(f"[AI]{prefix}({dt:.1f}s) 回复: {reply}")
         self.on_chat("ai", f"{prefix}{reply}")
 
         if speak and c and c.connected:
-            try:
-                self._tts_q.put_nowait((ip, reply,
-                                        cfg.get("tts_voice", TTS_VOICES[0][0]),
-                                        float(cfg.get("tts_volume", 0.85))))
-            except queue.Full:
-                self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
+            self._enqueue_tts(ip, reply, cfg, post_state=AI_ST_IDLE)
         else:
             self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
 

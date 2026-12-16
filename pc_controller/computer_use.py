@@ -29,10 +29,17 @@ import re
 import subprocess
 import time
 import webbrowser
+import winreg
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except Exception:
+    HAS_PSUTIL = False
 
 try:
     import uiautomation as auto
@@ -194,7 +201,7 @@ def classify_action_risk(action: ControlAction) -> str:
     blob = f"{action.kind} {action.summary} {json.dumps(action.params, ensure_ascii=False)}".lower()
     if any(k in blob for k in L3_DANGER_KEYWORDS):
         return "L3"
-    if action.kind in ("open_app", "open_url", "media", "scroll", "focus_window"):
+    if action.kind in ("open_app", "open_url", "media", "scroll", "focus_window", "focus_or_launch"):
         return "L1"
     if action.kind == "hotkey":
         hk = "+".join(action.params.get("keys", [])).lower()
@@ -206,7 +213,7 @@ def classify_action_risk(action: ControlAction) -> str:
     return "L3"
 
 
-# 常见安全桌面应用速开表
+# 常见安全桌面应用速开表（优先内置启动命令/网页；其他任意软件走三层智能窗口切前台+开始菜单自动发现）
 SAFE_APP_ALIASES: Dict[str, Tuple[str, List[str]]] = {
     "记事本": ("记事本", ["notepad.exe"]),
     "notepad": ("记事本", ["notepad.exe"]),
@@ -215,11 +222,183 @@ SAFE_APP_ALIASES: Dict[str, Tuple[str, List[str]]] = {
     "资源管理器": ("文件资源管理器", ["explorer.exe"]),
     "文件夹": ("文件资源管理器", ["explorer.exe"]),
     "画图": ("画图", ["mspaint.exe"]),
-    "浏览器": ("默认浏览器", ["__url__:https://www.bing.com"]),
     "b站": ("Bilibili", ["__url__:https://www.bilibili.com"]),
     "bilibili": ("Bilibili", ["__url__:https://www.bilibili.com"]),
     "github": ("GitHub", ["__url__:https://github.com"]),
 }
+
+# 中英文常见软件关键词映射（用于把已打开/最小化/托盘常驻或已安装的软件自动匹配并切到前台）
+APP_KEYWORD_MAP: Dict[str, List[str]] = {
+    "微信": ["微信", "weixin", "wechat"],
+    "weixin": ["微信", "weixin", "wechat"],
+    "wechat": ["微信", "weixin", "wechat"],
+    "qq": ["qq", "腾讯qq"],
+    "飞书": ["飞书", "feishu", "lark"],
+    "钉钉": ["钉钉", "dingtalk"],
+    "浏览器": ["msedge", "edge", "chrome", "firefox", "浏览器"],
+    "edge": ["msedge", "microsoft edge", "edge"],
+    "chrome": ["chrome", "google chrome"],
+    "谷歌": ["chrome", "google chrome"],
+    "vscode": ["code", "visual studio code", "vscode"],
+    "vs code": ["code", "visual studio code"],
+    "代码": ["code", "visual studio code"],
+    "网易云": ["cloudmusic", "网易云音乐"],
+    "网易云音乐": ["cloudmusic", "网易云音乐"],
+    "qq音乐": ["qqmusic", "qq音乐"],
+    "steam": ["steam", "steamwebhelper"],
+    "word": ["winword", "word", "wps"],
+    "excel": ["excel", "et"],
+    "ppt": ["powerpnt", "powerpoint", "wpp"],
+    "终端": ["windowsterminal", "wt", "powershell", "cmd"],
+    "命令行": ["windowsterminal", "wt", "powershell", "cmd"],
+    "设置": ["ms-settings", "设置"],
+}
+
+SW_RESTORE = 9
+SW_SHOW = 5
+kernel32 = ctypes.windll.kernel32
+
+
+def _expand_app_keywords(target: str) -> List[str]:
+    t = (target or "").strip().lower()
+    out = [t] if t else []
+    for k, vals in APP_KEYWORD_MAP.items():
+        if k == t or k in t:
+            for v in vals:
+                if v not in out:
+                    out.append(v)
+    return out
+
+
+def _bring_hwnd_to_front(hwnd: int) -> bool:
+    """可靠将目标窗口恢复并置顶前台（绕过 Windows 前台焦点锁，支持最小化窗口恢复）。"""
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached_fg = False
+        attached_tgt = False
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached_tgt:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def _find_any_window_matching(keywords: List[str]) -> Optional[Tuple[int, str, str]]:
+    """枚举所有顶层窗口（含最小化窗口！），返回最佳匹配 (hwnd, proc_name, title)。"""
+    matches: List[Tuple[int, int, str, str]] = []  # (priority, hwnd, proc, title)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title:
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        proc = ""
+        if HAS_PSUTIL and pid.value:
+            try:
+                proc = (psutil.Process(int(pid.value)).name() or "").lower()
+            except Exception:
+                proc = ""
+        proc_stem = proc[:-4] if proc.endswith(".exe") else proc
+        tl = title.lower()
+        for kw in keywords:
+            if not kw:
+                continue
+            if proc_stem == kw or tl == kw:
+                matches.append((0, int(hwnd), proc, title))
+                break
+            if kw in proc_stem or kw in tl:
+                matches.append((1, int(hwnd), proc, title))
+                break
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    if not matches:
+        return None
+    matches.sort(key=lambda x: x[0])
+    _p, hwnd, proc, title = matches[0]
+    return (hwnd, proc, title)
+
+
+_SHORTCUT_IGNORE_KW = ("卸载", "uninstall", "remove", "repair", "修复", "帮助", "help", "readme", "说明", "更新", "update")
+
+
+def _scan_windows_shortcuts() -> List[Tuple[str, str]]:
+    """扫描开始菜单与桌面快捷方式，自动排除卸载/帮助/修复项，返回 [(小写名称, 完整路径), ...]。"""
+    roots = [
+        os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+        os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
+    ]
+    found: List[Tuple[str, str]] = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for fn in files:
+                low = fn.lower()
+                if low.endswith((".lnk", ".url")):
+                    stem = os.path.splitext(fn)[0].lower()
+                    if any(bad in stem for bad in _SHORTCUT_IGNORE_KW):
+                        continue
+                    found.append((stem, os.path.join(dirpath, fn)))
+    return found
+
+
+def _find_registry_app_path(keywords: List[str]) -> str:
+    """查 Windows 注册表 App Paths，快速定位微信/Chrome/Edge 等已安装程序 exe 路径。"""
+    sub = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                idx = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    nl = name.lower()
+                    stem = nl[:-4] if nl.endswith(".exe") else nl
+                    if any(kw == stem or kw in stem for kw in keywords):
+                        try:
+                            with winreg.OpenKey(k, name) as sk:
+                                val, _ = winreg.QueryValueEx(sk, "")
+                                val = str(val).strip().strip('"')
+                                if val and os.path.isfile(val):
+                                    return val
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    return ""
 
 
 def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
@@ -227,7 +406,6 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
     raw = (text or "").strip()
     if not raw:
         return None
-    low = raw.lower()
 
     # 1) 媒体与音量控制 (L1)
     if any(k in raw for k in ("调大音量", "声音大一点", "音量加", "大声一点")):
@@ -249,19 +427,25 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
     if any(k in raw for k in ("往上翻", "向上滚动", "往上滚", "上一页")):
         return ControlAction("scroll", "向上滚动页面", {"delta": 5}, risk_level="L1")
 
-    # 3) 打开常用应用或网址 (L1)
-    m_open = re.search(r"(?:帮我|请)?打开\s*([^\s，,。！!？?]{1,24})", raw)
+    # 3) 打开 / 切换到任意应用或网址 (L1)
+    # 兼容“打开微信”、“帮我打开一下微信”、“切换到微信”、“把微信切到前台”
+    m_open = (
+        re.search(r"(?:帮我|请|给我)?(?:打开|启动|切到|切换到|呼出|唤出)(?:一下)?\s*([^，,。！!？?]{1,24})", raw)
+        or re.search(r"把\s*([^，,。！!？?]{1,20})\s*(?:打开|切到前台|放到前台|显示出来)", raw)
+    )
     if m_open:
-        target = m_open.group(1).strip()
+        target = m_open.group(1).strip(" ，,。！!？?的")
         tl = target.lower()
-        for alias, (label, cmd) in SAFE_APP_ALIASES.items():
-            if alias in tl:
-                if cmd[0].startswith("__url__:"):
-                    return ControlAction("open_url", f"打开网页 {label}", {"url": cmd[0][8:]}, risk_level="L1")
-                return ControlAction("open_app", f"启动 {label}", {"cmd": cmd}, risk_level="L1")
-        if "." in tl and not tl.endswith("."):
-            url = tl if tl.startswith(("http://", "https://")) else f"https://{tl}"
-            return ControlAction("open_url", f"打开网址 {url}", {"url": url}, risk_level="L1")
+        if target and target not in ("灯", "空调", "电视", "窗帘", "门"):
+            for alias, (label, cmd) in SAFE_APP_ALIASES.items():
+                if alias == tl or alias in tl:
+                    if cmd[0].startswith("__url__:"):
+                        return ControlAction("open_url", f"打开网页 {label}", {"url": cmd[0][8:]}, risk_level="L1")
+                    return ControlAction("open_app", f"启动 {label}", {"cmd": cmd}, risk_level="L1")
+            if "." in tl and not tl.endswith("."):
+                url = tl if tl.startswith(("http://", "https://")) else f"https://{tl}"
+                return ControlAction("open_url", f"打开网址 {url}", {"url": url}, risk_level="L1")
+            return ControlAction("focus_or_launch", f"打开/切换到「{target}」", {"target": target}, risk_level="L1")
 
     # 4) 网页搜索 (L1)
     m_search = re.search(r"(?:帮我)?(?:搜索|搜一下|百度一下|查一下网页)\s*(.+)$", raw)
@@ -321,6 +505,7 @@ class DualTrackComputerController:
         self.enabled = False
         self.allow_l2_auto = False  # 默认 L2 也走确认，用户可手动放宽；L3 永远强制确认！
         self._skill_cache: Dict[str, Dict[str, Any]] = self._load_cache()
+        self._shortcut_cache: Optional[List[Tuple[str, str]]] = None
 
     def set_policy(self, enabled: bool, allow_l2_auto: bool = False):
         self.enabled = bool(enabled)
@@ -458,6 +643,65 @@ class DualTrackComputerController:
             self.log(f"[控电脑][VLM兜底] 视觉定位失败: {e}")
             return None
 
+    def _focus_or_launch(self, target: str) -> Tuple[bool, str, str]:
+        """三层智能应用唤醒/启动：
+        1) 已打开或最小化的顶层窗口 -> 立即恢复并切到前台；
+        2) 最小化到右下角托盘的常驻进程（如微信/QQ/飞书）-> 重新拉起其 exe 触发单实例唤醒前台；
+        3) 未启动的软件 -> 自动检索开始菜单/桌面快捷方式与注册表 App Paths 启动。
+        返回 (ok, message, track_label)
+        """
+        kws = _expand_app_keywords(target)
+        if not kws:
+            return False, "未指定要打开的软件名称", "UIA/原生"
+
+        if "ms-settings" in kws:
+            os.startfile("ms-settings:")
+            return True, "已为你打开 Windows 设置", "Win32原生"
+
+        # Layer 1: 已打开或最小化的窗口直接切到前台
+        win_hit = _find_any_window_matching(kws)
+        if win_hit is not None:
+            hwnd, proc, title = win_hit
+            _bring_hwnd_to_front(hwnd)
+            return True, f"已把「{title[:20]}」切到前台", "Win32窗口切前台"
+
+        # Layer 2: 托盘常驻进程（例如微信/QQ 关到托盘时没有可见窗口，重调 exe 可立刻唤出主窗）
+        if HAS_PSUTIL:
+            for p in psutil.process_iter(["name", "exe"]):
+                try:
+                    pname = (p.info.get("name") or "").lower()
+                    pstem = pname[:-4] if pname.endswith(".exe") else pname
+                    exe = p.info.get("exe") or ""
+                    if exe and os.path.isfile(exe) and any(kw == pstem or kw in pstem for kw in kws):
+                        subprocess.Popen([exe], shell=False)
+                        return True, f"已从后台托盘唤出「{target}」", "Win32托盘唤醒"
+                except Exception:
+                    continue
+
+        # Layer 3: 开始菜单 / 桌面快捷方式 + 注册表 App Paths 自动发现启动
+        if self._shortcut_cache is None:
+            self._shortcut_cache = _scan_windows_shortcuts()
+        best_lnk = ""
+        for stem, path in self._shortcut_cache:
+            if any(kw == stem for kw in kws):
+                best_lnk = path
+                break
+        if not best_lnk:
+            for stem, path in self._shortcut_cache:
+                if any(kw in stem for kw in kws):
+                    best_lnk = path
+                    break
+        if best_lnk:
+            os.startfile(best_lnk)
+            return True, f"已为你启动「{target}」", "开始菜单启动"
+
+        reg_exe = _find_registry_app_path(kws)
+        if reg_exe:
+            subprocess.Popen([reg_exe], shell=False)
+            return True, f"已为你启动「{target}」", "注册表AppPaths"
+
+        return False, f"我在电脑里没找到叫「{target}」的软件或窗口", "未命中"
+
     # ---------------- 统一执行入口（含安全分级审核 + 技能缓存） ----------------
     def execute_action(self, action: ControlAction, allow_override_enable: bool = False) -> ControlResult:
         t0 = time.time()
@@ -505,6 +749,13 @@ class DualTrackComputerController:
                 dt = int((time.time() - t0) * 1000)
                 self.log(f"[控电脑][原生 {dt}ms] ✅ {action.summary}")
                 return ControlResult(True, f"已为你{action.summary}", track="UIA/原生", risk_level=action.risk_level, elapsed_ms=dt)
+
+            if action.kind == "focus_or_launch":
+                target = str(action.params.get("target") or "")
+                ok, msg, trk = self._focus_or_launch(target)
+                dt = int((time.time() - t0) * 1000)
+                self.log(f"[控电脑][{trk} {dt}ms] {'✅' if ok else '⚠'} {msg}")
+                return ControlResult(ok, msg, track=trk, risk_level=action.risk_level, elapsed_ms=dt)
 
             if action.kind == "open_url":
                 url = str(action.params.get("url") or "")
