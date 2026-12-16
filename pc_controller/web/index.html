@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lumo（咯莫）— 个人 AI 桌面伙伴</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- 左侧深靛宇宙玻璃舱侧边栏 -->
+    <aside class="sidebar">
+      <div class="sb-brand">
+        <img class="sb-logo" src="/icon.png" alt="Lumo" />
+        <div class="sb-brand-text">
+          <div class="sb-name">Lumo <span class="sb-cn">咯莫</span></div>
+          <div class="sb-ver">ASTRO-CAT COMPANION · V2.0</div>
+        </div>
+      </div>
+
+      <!-- Lumo 专属实时伴侣互动舱 -->
+      <div class="lumo-pod" id="sb-status-card">
+        <div class="lumo-pod-top">
+          <div class="lumo-avatar-wrap">
+            <img class="lumo-avatar" src="/mascot.png" alt="Lumo 咯莫" />
+            <span class="lumo-live-badge" id="lumo-live-badge"></span>
+          </div>
+          <div class="lumo-pod-info">
+            <div class="sb-status-row">
+              <span class="dot offline" id="sb-dot"></span>
+              <span class="sb-status-label" id="sb-status-label">等待小猫接入</span>
+            </div>
+            <div class="sb-status-sub" id="sb-status-sub">UDP 19527 · BLE 待命</div>
+          </div>
+        </div>
+        <div class="visor-bar offline" id="lumo-visor-bar" title="与实体机器人状态实时联动">
+          <div class="visor-face">
+            <span class="v-blush"></span>
+            <span class="v-eye"></span>
+            <span class="v-mouth">ω</span>
+            <span class="v-eye"></span>
+            <span class="v-blush"></span>
+          </div>
+          <span class="visor-mood" id="lumo-visor-mood">休眠待机中</span>
+        </div>
+      </div>
+
+      <nav class="sb-nav" id="sb-nav">
+        <button class="nav-item active" data-tab="devices">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+          <span>设备与控屏</span>
+        </button>
+        <button class="nav-item" data-tab="voice">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>
+          <span>AI 语音与识物</span>
+        </button>
+        <button class="nav-item" data-tab="camera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>摄像头实时眼</span>
+        </button>
+        <button class="nav-item" data-tab="memory">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="7" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="17" r="2"/><path d="M6.8 7.2 10 10.2M17.2 8.2 14 10.4M7.7 16.7 10.3 13.8M16.3 15.8 13.9 13.7"/></svg>
+          <span>记忆星图与提醒</span>
+          <span class="nav-badge" id="nav-ambient-badge" style="display:none">0</span>
+        </button>
+        <button class="nav-item" data-tab="pc">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H4z"/><path d="M9 9l2 2-2 2M13 13h3M8 20h8"/></svg>
+          <span>读屏与控电脑</span>
+        </button>
+      </nav>
+
+      <div class="sb-foot">
+        <button class="sb-foot-btn" id="btn-theme" title="切换月光浅色 / 星夜深色">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <span id="lbl-theme">星夜深色</span>
+        </button>
+        <button class="sb-foot-btn" id="btn-hide-tray" title="隐藏到右下角系统托盘继续后台值守">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+          <span>隐入托盘</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 右侧主内容区 -->
+    <div class="main-wrap">
+      <!-- 顶部仪器状态栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">设备与控屏</h1>
+          <span class="presence-pill" id="presence-pill">等待设备连接...</span>
+        </div>
+        <div class="topbar-right">
+          <div class="mini-metric">
+            <span class="mm-lbl">AI 通道</span>
+            <span class="mm-val" id="top-ai-state">待机</span>
+          </div>
+          <div class="mini-metric">
+            <span class="mm-lbl">注视</span>
+            <span class="mm-val num" id="top-gaze">0%</span>
+          </div>
+          <div class="mini-metric">
+            <span class="mm-lbl">显示器</span>
+            <span class="mm-val num" id="top-mon">--</span>
+          </div>
+          <button class="btn-ghost btn-sm" id="btn-toggle-log">
+            <span>运行日志</span>
+            <span class="badge-num" id="log-count">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主滚动工作台 -->
+      <main class="workspace">
+
+        <!-- ==================== TAB 1: 设备与控屏 ==================== -->
+        <section class="panel active" id="tab-devices">
+          <div class="grid-2">
+            <!-- 设备发现与列表 -->
+            <div class="card span-2">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">机器人设备列表</div>
+                  <div class="card-sub">自动发现同局域网 Wi-Fi 与附近蓝牙保底通道</div>
+                </div>
+                <div class="row-gap">
+                  <div class="seg" id="seg-conn-mode">
+                    <button data-val="single" class="active">单连接</button>
+                    <button data-val="multi">多连接</button>
+                  </div>
+                  <button class="btn btn-sm" id="btn-ble-scan">扫描蓝牙</button>
+                  <button class="btn btn-sm" id="btn-add-dev">+ 手动 IP</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>设备名称</th>
+                      <th>所在 Wi-Fi</th>
+                      <th>IP / 蓝牙地址</th>
+                      <th>备注</th>
+                      <th>状态</th>
+                      <th style="text-align:right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dev-tbody">
+                    <tr><td colspan="6" class="empty-cell">正在搜索附近与同网内的 Lumo 设备…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Wi-Fi 蓝牙保底配网 & 硬件模式 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">Wi-Fi 配网与连接模式</div>
+                  <div class="card-sub">蓝牙保底推送 2.4GHz 热点，支持纯 USB 有线切屏</div>
+                </div>
+              </div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>2.4GHz Wi-Fi 名称</span>
+                  <input type="text" id="in-wifi-ssid" placeholder="例如 iPhone Duo" />
+                </label>
+                <label class="field flex-1">
+                  <span>Wi-Fi 密码</span>
+                  <input type="password" id="in-wifi-pass" placeholder="输入热点密码" />
+                </label>
+              </div>
+              <div class="action-row">
+                <button class="btn btn-accent" id="btn-push-wifi">推送 Wi-Fi 到选中设备</button>
+                <button class="btn btn-sm" id="btn-mode-wifi">切亮屏 Wi-Fi+BLE</button>
+                <button class="btn btn-sm" id="btn-mode-usb">切纯 USB 关屏</button>
+              </div>
+              <div class="hairline"></div>
+              <div class="kv-row">
+                <span class="kv-k">USB 串口</span>
+                <span class="kv-v num" id="lbl-usb-port">AUTO</span>
+                <button class="btn btn-sm" id="btn-calibrate-bg">采集空座背景 (5s)</button>
+              </div>
+            </div>
+
+            <!-- 双显示器 DDC/CI 与控屏策略 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">多屏守护与自动息屏</div>
+                  <div class="card-sub">离座平滑调暗 / 极黑保护，动键鼠或回座瞬间唤醒</div>
+                </div>
+                <button class="btn btn-sm" id="btn-mon-refresh">刷新亮度</button>
+              </div>
+
+              <div class="mon-bars" id="mon-bars"></div>
+
+              <div class="action-row" style="margin-top:10px">
+                <button class="btn btn-sm" data-disp="dim">测试调暗</button>
+                <button class="btn btn-sm" data-disp="off">测试极黑/息屏</button>
+                <button class="btn btn-sm btn-primary" data-disp="wake">恢复原亮度</button>
+              </div>
+
+              <div class="hairline"></div>
+
+              <div class="toggle-grid">
+                <label class="toggle-row">
+                  <span>开机自动静默启动</span>
+                  <input type="checkbox" class="switch" id="chk-autostart" />
+                </label>
+                <label class="toggle-row">
+                  <span>暂停自动控屏</span>
+                  <input type="checkbox" class="switch" id="chk-paused" />
+                </label>
+                <label class="toggle-row">
+                  <span>键鼠活跃 (20s) 防调暗</span>
+                  <input type="checkbox" class="switch" id="chk-guard-input" />
+                </label>
+              </div>
+
+              <div class="form-row" style="margin-top:10px">
+                <label class="field">
+                  <span>息屏方式</span>
+                  <select id="sel-off-mode">
+                    <option value="safe_black">安全极黑省电 (推荐)</option>
+                    <option value="hw_power_off">硬件断电息屏</option>
+                  </select>
+                </label>
+                <label class="field sm">
+                  <span>调暗(秒)</span>
+                  <input type="number" id="in-dim-sec" min="5" max="600" />
+                </label>
+                <label class="field sm">
+                  <span>息屏(秒)</span>
+                  <input type="number" id="in-off-sec" min="10" max="1800" />
+                </label>
+                <label class="field sm">
+                  <span>最低亮度%</span>
+                  <input type="number" id="in-min-bright" min="0" max="80" />
+                </label>
+                <button class="btn btn-primary btn-sm self-end" id="btn-save-disp">保存同步</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 2: AI 语音与识物 ==================== -->
+        <section class="panel" id="tab-voice">
+          <div class="grid-2">
+            <!-- 语音网关与自然感知 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">自然对话与声纹感知</div>
+                  <div class="card-sub" id="ai-gw-sub">等待设备连入语音视觉通道...</div>
+                </div>
+                <label class="toggle-inline">
+                  <span>启用网关</span>
+                  <input type="checkbox" class="switch" id="chk-ai-enabled" />
+                </label>
+              </div>
+
+              <div class="field-lbl">触发模式</div>
+              <div class="seg full" id="seg-dialog-mode">
+                <button data-val="natural" class="active">自然感知免唤醒</button>
+                <button data-val="wake">唤醒词模式</button>
+                <button data-val="free">全免唤醒直聊</button>
+              </div>
+
+              <div class="vp-banner">
+                <div>
+                  <div class="vp-title" id="vp-status-title">主人声纹：未录入</div>
+                  <div class="vp-sub" id="vp-engine-lbl">CAM++ 神经声纹引擎</div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-accent btn-sm" id="btn-vp-enroll">录入声纹 (3句)</button>
+                  <button class="btn btn-sm" id="btn-vp-append">+ 追加1句</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-vp-clear">清空</button>
+                </div>
+              </div>
+
+              <div class="toggle-grid" style="margin-top:10px">
+                <label class="toggle-row">
+                  <span>仅认主人声纹 (防旁人)</span>
+                  <input type="checkbox" class="switch" id="chk-vp-strict" />
+                </label>
+                <label class="toggle-row">
+                  <span>眼神 / 瞥视感知</span>
+                  <input type="checkbox" class="switch" id="chk-gaze-boost" />
+                </label>
+                <label class="toggle-row">
+                  <span>拿不准时反问确认</span>
+                  <input type="checkbox" class="switch" id="chk-allow-clarify" />
+                </label>
+                <label class="field inline-num">
+                  <span>声纹阈值</span>
+                  <input type="number" id="in-vp-th" step="0.02" min="0.2" max="0.9" />
+                </label>
+              </div>
+              <div class="att-strip" id="att-strip">实时感知：待机中</div>
+            </div>
+
+            <!-- 消费级 3 行大模型与语音合成配置 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">大模型与语音合成配置</div>
+                  <div class="card-sub">选服务商填 Key 即可使用，URL 与集群收纳在高级设置</div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-sm" id="btn-open-adv">高级设置</button>
+                  <button class="btn btn-primary btn-sm" id="btn-save-ai">保存配置</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>大模型服务商</span>
+                  <select id="sel-ai-preset"></select>
+                </label>
+                <label class="field flex-1">
+                  <span>模型</span>
+                  <input type="text" id="in-ai-model" list="dl-ai-models" />
+                  <datalist id="dl-ai-models"></datalist>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>API Key</span>
+                  <input type="password" id="in-ai-key" placeholder="粘贴对应平台 API Key" />
+                </label>
+                <label class="field flex-1">
+                  <span>唤醒词 (逗号分隔)</span>
+                  <input type="text" id="in-wake-words" placeholder="咯莫,Lumo,小智" />
+                </label>
+              </div>
+
+              <div class="hairline"></div>
+
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>语音合成 (TTS)</span>
+                  <select id="sel-tts-provider"></select>
+                </label>
+                <label class="field flex-1">
+                  <span>音色</span>
+                  <select id="sel-tts-voice"></select>
+                </label>
+                <button class="btn btn-sm self-end" id="btn-test-tts">试听</button>
+              </div>
+
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>TTS API Key (本地 Kokoro 留空)</span>
+                  <input type="password" id="in-tts-key" placeholder="豆包 / 通义语音 Key" />
+                </label>
+                <label class="field sm">
+                  <span>语音识别</span>
+                  <select id="sel-asr-model">
+                    <option value="tiny">tiny</option>
+                    <option value="base">base</option>
+                    <option value="small">small</option>
+                    <option value="medium">medium</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- 气泡对话记录 + 高清抓拍预览 -->
+            <div class="card chat-card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">对话记录</div>
+                  <div class="card-sub">自然语音与文字指令实时同步</div>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btn-clear-chat">清空记忆</button>
+              </div>
+              <div class="chat-feed" id="chat-feed">
+                <div class="chat-empty">直接看向 Lumo 说话，或在下方输入文字测试对话…</div>
+              </div>
+              <div class="chat-composer">
+                <input type="text" id="in-chat-ask" placeholder="输入文字直接和 Lumo 对话或测试控电脑…" />
+                <button class="btn btn-sm" id="btn-chat-ask-photo" title="附带抓拍照片提问">拍图问</button>
+                <button class="btn btn-primary btn-sm" id="btn-chat-ask">发送</button>
+              </div>
+            </div>
+
+            <div class="card snap-card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">800×600 高清识物抓拍</div>
+                  <div class="card-sub" id="snap-meta">喊“看看这个”或点击下方抓拍</div>
+                </div>
+                <button class="btn btn-sm" id="btn-snap-now">立即抓拍</button>
+              </div>
+              <div class="snap-stage" id="snap-stage">
+                <div class="snap-placeholder">尚未抓拍画面</div>
+                <img id="snap-img" alt="Snapshot" style="display:none" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 3: 摄像头实时眼 ==================== -->
+        <section class="panel" id="tab-camera">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">机器人摄像头实时视角</div>
+                <div class="card-sub">查看小板视线范围、暗光效果与摆放角度，调试眼神注视灵敏度</div>
+              </div>
+              <div class="row-gap">
+                <span class="pill num" id="cam-fps-pill">IDLE · 0 FPS</span>
+                <button class="btn btn-accent" id="btn-cam-toggle">开启实时画面</button>
+              </div>
+            </div>
+            <div class="cam-viewport">
+              <div class="cam-reticle"></div>
+              <img id="cam-img" alt="Live Camera" style="display:none" />
+              <div class="cam-placeholder" id="cam-placeholder">点击右上角「开启实时画面」建立局域网预览流</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 4: 记忆星图与提醒 ==================== -->
+        <section class="panel" id="tab-memory">
+          <div class="grid-mem">
+            <!-- 交互式深墨记忆星图 -->
+            <div class="card dark-plate">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">本地记忆星图</div>
+                  <div class="card-sub">SQLite 离线私有存储 · 自动语义连线 · 点击星点查看详情</div>
+                </div>
+                <div class="row-gap">
+                  <input type="text" class="dark-in" id="in-mem-search" placeholder="检索记忆…" />
+                  <button class="btn btn-dark btn-sm" id="btn-mem-refresh">刷新</button>
+                </div>
+              </div>
+              <div class="star-wrap">
+                <canvas id="star-canvas"></canvas>
+              </div>
+              <div class="star-detail" id="star-detail">
+                <span id="star-detail-txt">点击任意星点查看完整记忆内容与关联标签</span>
+                <button class="btn btn-danger btn-sm" id="btn-del-mem" style="display:none">删除记忆</button>
+              </div>
+              <div class="form-row" style="margin-top:10px">
+                <select id="sel-mem-cat" class="dark-in" style="width:110px">
+                  <option value="fact">个人事实</option>
+                  <option value="preference">喜好习惯</option>
+                  <option value="plan">计划待办</option>
+                  <option value="person">人物关系</option>
+                  <option value="note" selected>随手备忘</option>
+                </select>
+                <input type="text" class="dark-in flex-1" id="in-mem-add" placeholder="手动记入一条新记忆，例如：我喜欢喝冰美式少糖…" />
+                <button class="btn btn-accent btn-sm" id="btn-mem-add">写入星图</button>
+              </div>
+            </div>
+
+            <!-- 中文自然语言定时提醒 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">主动定时提醒</div>
+                  <div class="card-sub">到点自动通过机器人扬声器温柔播报并桌面弹窗</div>
+                </div>
+                <button class="btn btn-sm" id="btn-rem-test">10 秒测试</button>
+              </div>
+              <div class="form-row">
+                <input type="text" class="flex-1" id="in-rem-nl" placeholder="例如：10分钟后提醒我喝水 / 每天23:00提醒我睡觉" />
+                <button class="btn btn-primary btn-sm" id="btn-rem-add">添加</button>
+              </div>
+              <div class="rem-list" id="rem-list">
+                <div class="chat-empty">暂无待触发提醒</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 环境读屏待确认智能日程箱 + 实时沉淀活动流 -->
+          <div class="grid-2" style="margin-top:16px">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">待确认智能日程箱 <span class="pill warn num" id="amb-prop-cnt">0</span></div>
+                  <div class="card-sub">从屏幕聊天/文档中自动识别的会议、DDL 与改期通知，一键确认入提醒</div>
+                </div>
+                <button class="btn btn-accent btn-sm" id="btn-amb-scan-mem">立即分析当前窗口</button>
+              </div>
+              <div class="rem-list compact" id="amb-prop-list">
+                <div class="chat-empty">暂无待确认日程 — 开启「环境读屏」或点击右上角立即分析授权窗口</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">环境读屏沉淀记录</div>
+                  <div class="card-sub" id="amb-stats-sub">已巡检 0 次 · 省流跳过 0 次 · 自动记入 0 条星图记忆</div>
+                </div>
+              </div>
+              <div class="rem-list compact" id="amb-act-list">
+                <div class="chat-empty">尚未产生自动感知记录（密码框/网银/无痕窗口永久硬跳过）</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 5: 读屏与控电脑 ==================== -->
+        <section class="panel" id="tab-pc">
+          <div class="grid-2">
+            <!-- 隐私授权与三级无按键安全策略 -->
+            <div class="card span-2">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">隐私授权与三级无按键安全策略</div>
+                  <div class="card-sub">密码管理器 / 网银支付 / 无痕隐私窗口永久硬拦截 · L3 高危操作强制弹窗确认</div>
+                </div>
+                <div class="seg" id="seg-screen-mode">
+                  <button data-val="whitelist" class="active">仅白名单软件</button>
+                  <button data-val="allow_all">完全放行模式 (类 Skydive)</button>
+                </div>
+              </div>
+
+              <div class="toggle-grid cols-3">
+                <label class="toggle-row">
+                  <span>启用语音读屏问答</span>
+                  <input type="checkbox" class="switch" id="chk-screen-read" />
+                </label>
+                <label class="toggle-row">
+                  <span>启用 UIA / 视觉双轨控电脑</span>
+                  <input type="checkbox" class="switch" id="chk-pc-use" />
+                </label>
+                <label class="toggle-row">
+                  <span>放行 L2 中风险操作 (点按钮/输入/关窗)</span>
+                  <input type="checkbox" class="switch" id="chk-l2-auto" />
+                </label>
+              </div>
+
+              <div class="hairline"></div>
+
+              <!-- 极速加速与分层算力 -->
+              <div class="accel-bar">
+                <label class="toggle-inline">
+                  <input type="checkbox" class="switch" id="chk-prewarm" />
+                  <span>说话预截屏 + 预热 OCR</span>
+                </label>
+                <label class="toggle-inline">
+                  <input type="checkbox" class="switch" id="chk-gpu-ocr" />
+                  <span>GPU 加速 OCR</span>
+                </label>
+                <label class="field inline-num">
+                  <span>长程最大步数</span>
+                  <input type="number" id="in-max-steps" min="4" max="25" />
+                </label>
+                <label class="toggle-inline">
+                  <input type="checkbox" class="switch" id="chk-local-vlm" />
+                  <span>本地 Ollama 视觉:</span>
+                </label>
+                <input type="text" id="in-local-vlm" list="dl-local-vlm" placeholder="qwen2.5vl:7b" style="width:140px" />
+                <datalist id="dl-local-vlm">
+                  <option value="qwen2.5vl:7b"></option>
+                  <option value="qwen2.5vl:3b"></option>
+                  <option value="minicpm-v"></option>
+                </datalist>
+                <button class="btn btn-sm" id="btn-probe-gpu">检测算力</button>
+                <button class="btn btn-sm btn-accent" id="btn-install-cuda" style="display:none">一键装 CUDA</button>
+              </div>
+              <div class="accel-status" id="accel-status">正在检测本机 GPU / Ollama 状态…</div>
+            </div>
+
+            <!-- 环境读屏自动感知控制卡（四级漏斗：差分取字 → 记忆星图 & 待确认日程） -->
+            <div class="card span-2">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">环境读屏自动感知（四级漏斗 · 文档/消息 → 记忆星图 & 智能日程）</div>
+                  <div class="card-sub">仅在授权窗口画面与文字真正新增时触发轻量抽取，发呆/刷剧 0 算力消耗；敏感窗口永久硬拦截</div>
+                </div>
+                <div class="row-gap">
+                  <div class="seg" id="seg-amb-rem-mode">
+                    <button data-val="confirm" class="active">进待确认箱 (推荐)</button>
+                    <button data-val="auto">高置信自动入提醒</button>
+                  </div>
+                  <button class="btn btn-accent btn-sm" id="btn-amb-scan-now">立即分析当前窗口</button>
+                </div>
+              </div>
+              <div class="toggle-grid cols-3">
+                <label class="toggle-row">
+                  <span>开启后台环境读屏感知</span>
+                  <input type="checkbox" class="switch" id="chk-amb-enabled" />
+                </label>
+                <label class="toggle-row">
+                  <span>文档/消息要点自动写入记忆星图</span>
+                  <input type="checkbox" class="switch" id="chk-amb-auto-mem" />
+                </label>
+                <label class="toggle-row">
+                  <span>发现新日程时轻声语音提示</span>
+                  <input type="checkbox" class="switch" id="chk-amb-voice" />
+                </label>
+              </div>
+              <div class="form-row" style="margin-top:10px;align-items:center;flex-wrap:wrap">
+                <div class="seg" id="seg-amb-vision-mode" title="本地 OCR 只传脱敏文字（省流）；多模态整窗识图把变化后的授权窗口完整截图发给视觉大模型，能分清左右气泡、顶部群名与上下文">
+                  <button data-val="ocr_text" class="active">本地 OCR 传字 (极省流)</button>
+                  <button data-val="vision_vlm">多模态整窗识图 (高准确)</button>
+                </div>
+                <label class="field inline-num">
+                  <span>变化巡检周期(秒)</span>
+                  <input type="number" id="in-amb-interval" min="3" max="180" value="5" />
+                </label>
+                <span class="pill" id="amb-model-pill">跟随主模型</span>
+                <span class="accel-status" id="amb-status-bar" style="margin:0">状态：待机（未开启自动环境读屏）</span>
+              </div>
+              <div class="hairline"></div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>独立后台分析服务商（留空默认跟随主聊天模型）</span>
+                  <select id="sel-amb-preset">
+                    <option value="">跟随主聊天模型（默认）</option>
+                  </select>
+                </label>
+                <label class="field flex-1">
+                  <span>后台分析模型（如 glm-4.6-flash / qwen2.5:3b）</span>
+                  <input type="text" id="in-amb-model" list="dl-amb-models" placeholder="留空自动使用推荐轻量模型" />
+                  <datalist id="dl-amb-models">
+                    <option value="glm-4.6v-flash"></option>
+                    <option value="glm-4.6-flash"></option>
+                    <option value="glm-4.5-flash"></option>
+                    <option value="glm-4-flash"></option>
+                    <option value="deepseek-flash"></option>
+                    <option value="qwen-vl-plus"></option>
+                    <option value="qwen-turbo"></option>
+                    <option value="qwen2.5vl:7b"></option>
+                    <option value="qwen2.5:3b"></option>
+                  </datalist>
+                </label>
+                <label class="field flex-1">
+                  <span>独立 API Key（清空即刻回退主模型；Ollama 免填）</span>
+                  <input type="password" id="in-amb-key" placeholder="留空 = 自动跟随主聊天模型" />
+                </label>
+                <button class="btn btn-sm self-end" id="btn-save-amb-llm">保存模型</button>
+              </div>
+            </div>
+
+            <!-- 左栏：读屏守卫与桌面可见窗口 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">桌面可见窗口与白名单</div>
+                  <div class="card-sub">实时审计可读取与拦截状态</div>
+                </div>
+                <button class="btn btn-sm" id="btn-win-refresh">刷新窗口</button>
+              </div>
+              <div class="form-row">
+                <input type="text" class="flex-1" id="in-wl" placeholder="逗号分隔进程名，如 wps.exe, msedge.exe" />
+                <button class="btn btn-sm" id="btn-save-wl">保存白名单</button>
+              </div>
+              <div class="table-wrap sm-table">
+                <table class="data-table">
+                  <thead><tr><th>进程</th><th>窗口标题</th><th>策略</th><th></th></tr></thead>
+                  <tbody id="win-tbody"></tbody>
+                </table>
+              </div>
+              <pre class="mini-console" id="read-out">点击某行右侧「试读」或「+白名单」测试读屏守卫…</pre>
+            </div>
+
+            <!-- 右栏：双轨高速控电脑调试台 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">控电脑调试台</div>
+                  <div class="card-sub">支持自然中文连招 · 技能缓存: <span class="num" id="lbl-cache-cnt">0</span> 条</div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-sm" id="btn-scan-uia">扫描 UIA</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清缓存</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <input type="text" class="flex-1" id="in-pc-cmd" value="把电脑音量调到15%" placeholder="输入自然中文指令测试…" />
+                <button class="btn btn-primary btn-sm" id="btn-run-pc">执行</button>
+              </div>
+              <div class="chip-row" id="pc-quick-chips">
+                <button class="chip" data-cmd="把音量调到15%">音量 15%</button>
+                <button class="chip" data-cmd="打开记事本">打开记事本</button>
+                <button class="chip" data-cmd="把微信放主屏右半边">微信右半屏</button>
+                <button class="chip" data-cmd="打开网易云随便放首歌">网易云放歌</button>
+              </div>
+              <pre class="mini-console tall" id="pc-out"></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 底部可折叠智能滚动系统日志抽屉 -->
+      <section class="log-drawer collapsed" id="log-drawer">
+        <div class="log-bar">
+          <div class="row-gap">
+            <span class="log-bar-title">系统运行日志</span>
+            <label class="toggle-inline sm-txt">
+              <input type="checkbox" id="chk-log-follow" checked />
+              <span>底部自动跟随（上滑翻阅自动暂停）</span>
+            </label>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-ghost btn-sm" id="btn-log-bottom">回到底部</button>
+            <button class="btn btn-ghost btn-sm" id="btn-log-clear">清空</button>
+            <button class="btn btn-ghost btn-sm" id="btn-log-close">收起</button>
+          </div>
+        </div>
+        <div class="log-body" id="log-body"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 模态弹窗 1：高级 AI / TTS 设置 -->
+  <div class="modal-mask" id="modal-adv">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>高级接口与集群设置</h3>
+        <button class="btn-icon" data-close="modal-adv">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>大模型 API Base URL</span>
+          <input type="text" id="in-adv-ai-url" placeholder="https://api.deepseek.com/v1" />
+        </label>
+        <div class="hairline"></div>
+        <label class="field">
+          <span>TTS 接口 URL (留空走服务商默认)</span>
+          <input type="text" id="in-adv-tts-url" placeholder="https://voice.cn-beijing.volces.com/api/v3/text-to-speech" />
+        </label>
+        <label class="field">
+          <span>TTS 模型 / 集群 ID</span>
+          <input type="text" id="in-adv-tts-model" placeholder="doubao-seed-tts-3.0" />
+        </label>
+        <label class="field">
+          <span>TTS 播报音量倍率 (0.2 ~ 1.5)</span>
+          <input type="number" id="in-adv-tts-vol" step="0.05" min="0.2" max="1.5" />
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-adv">取消</button>
+        <button class="btn btn-primary" id="btn-adv-save">保存高级配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态弹窗 2：三句式声纹录入向导（手机语音助手风格） -->
+  <div class="modal-mask" id="modal-vp">
+    <div class="modal-card vp-modal">
+      <div class="modal-head">
+        <h3>主人声纹录入向导</h3>
+        <button class="btn-icon" id="btn-vp-close">✕</button>
+      </div>
+      <div class="modal-body center-col">
+        <div class="vp-steps" id="vp-steps">
+          <div class="vp-step active">1</div>
+          <div class="vp-line"></div>
+          <div class="vp-step">2</div>
+          <div class="vp-line"></div>
+          <div class="vp-step">3</div>
+        </div>
+        <div class="vp-ring" id="vp-ring">
+          <span class="num" id="vp-ring-num">0 / 3</span>
+        </div>
+        <div class="vp-prompt" id="vp-prompt">请用平时自然的语气对着机器人说出第 1 句话…</div>
+        <div class="vp-hint" id="vp-hint">参考例句：“咯莫你好，今天天气怎么样” · “帮我看看现在几点了”</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="btn-vp-cancel">结束向导</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态弹窗 3：L2 / L3 高风险操作安全确认弹窗 -->
+  <div class="modal-mask" id="modal-confirm">
+    <div class="modal-card confirm-modal">
+      <div class="modal-head">
+        <h3 id="cfm-title">安全确认 — L3 高风险操作</h3>
+      </div>
+      <div class="modal-body">
+        <div class="cfm-badge" id="cfm-badge">L3 强制人工确认</div>
+        <p class="cfm-desc">Lumo（咯莫）请求在你的电脑上执行：</p>
+        <div class="cfm-box" id="cfm-summary">-</div>
+        <p class="cfm-warn">超时未确认或点击“拦截”将立即中止此操作。</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-danger" id="btn-cfm-deny">立即拦截</button>
+        <button class="btn btn-primary" id="btn-cfm-allow">允许执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态弹窗 4：手动添加 IP 设备 -->
+  <div class="modal-mask" id="modal-add-dev">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>手动添加局域网设备</h3>
+        <button class="btn-icon" data-close="modal-add-dev">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>设备局域网 IP</span>
+          <input type="text" id="in-add-ip" placeholder="例如 10.52.200.136" />
+        </label>
+        <label class="field">
+          <span>显示名称 (可选)</span>
+          <input type="text" id="in-add-name" placeholder="例如 DeskBot-S3" />
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-add-dev">取消</button>
+        <button class="btn btn-primary" id="btn-add-dev-ok">添加并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 提示容器 -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

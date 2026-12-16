@@ -8,8 +8,11 @@ miniaudio>=1.60
 faster-whisper>=1.0
 onnxruntime>=1.18
 pystray>=0.19
+pywebview>=5.0
 numpy>=1.26
 huggingface_hub>=0.23
+uiautomation>=2.0.18
+rapidocr-onnxruntime>=1.3.20
 
 # 可选：想让语音识别走 CUDA（快 20 倍以上），再装这两个（约 1GB）
 #   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
