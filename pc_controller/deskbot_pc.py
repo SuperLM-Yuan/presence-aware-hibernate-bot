@@ -76,10 +76,14 @@ from voiceprint import (
     download_voiceprint_model,
     voiceprint_model_ready,
 )
+from memory_graph import MemoryGraphStore
+from screen_guard import DEFAULT_SCREEN_WHITELIST, WhitelistScreenGuard
+from computer_use import DualTrackComputerController
+from lumo_brain_tabs import MemoryStarTab, ScreenControlTab, ask_action_confirm_on_ui
 
 
 APP_NAME = "DeskBot-S3"
-APP_TITLE = "DeskBot-S3 — 智能桌面伴侣 · 控屏与 AI 语音识物"
+APP_TITLE = "Lumo (哦莫) v2.0 — 桌面伴侣公共大脑 · 控屏 / 语音 / 记忆星图 / 控电脑"
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")  # 打包成 exe 后指向 exe 所在目录
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -150,6 +154,11 @@ def load_config():
         "tts_voice": TTS_VOICES[0][0],
         "tts_volume": 0.85,
         "asr_model": "base",
+        # v2.0 公共大脑配置（默认隐私保守：读屏与控电脑默认关闭，需用户显式授权开启）
+        "screen_read_enabled": False,
+        "screen_whitelist": list(DEFAULT_SCREEN_WHITELIST),
+        "computer_use_enabled": False,
+        "computer_l2_auto": False,
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -1225,6 +1234,41 @@ class DeskBotApp:
             on_voice_ready=self.on_ai_voice_ready,
         )
 
+        # v2.0 公共大脑核心引擎（所有硬件路线共享）
+        self.screen_read_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("screen_read_enabled", False)))
+        self.computer_use_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("computer_use_enabled", False)))
+        self.computer_l2_auto_var = tk.BooleanVar(value=bool(self.cfg.get("computer_l2_auto", False)))
+
+        self.memory_store = MemoryGraphStore(
+            db_path=os.path.join(APP_DIR, "lumo_memory.db"),
+            on_log=self.log,
+            on_reminder_due=self._on_reminder_due,
+        )
+        self.screen_guard = WhitelistScreenGuard(
+            whitelist=list(self.cfg.get("screen_whitelist") or DEFAULT_SCREEN_WHITELIST),
+            enabled=bool(self.cfg.get("screen_read_enabled", False)),
+            on_log=self.log,
+        )
+        self.computer_ctrl = DualTrackComputerController(
+            screen_guard=self.screen_guard,
+            cache_path=os.path.join(APP_DIR, "skill_cache.json"),
+            get_cfg_fn=self._snapshot_ai_cfg,
+            confirm_fn=lambda act: ask_action_confirm_on_ui(self._post_ui, act),
+            on_log=self.log,
+        )
+        self.computer_ctrl.set_policy(
+            enabled=bool(self.cfg.get("computer_use_enabled", False)),
+            allow_l2_auto=bool(self.cfg.get("computer_l2_auto", False)),
+        )
+        self.ai.attach_v2_brain(
+            memory_store=self.memory_store,
+            screen_guard=self.screen_guard,
+            computer_ctrl=self.computer_ctrl,
+            on_memory_changed=self._on_memory_changed,
+        )
+        self._mem_tab_ui = None
+        self._screen_tab_ui = None
+
         self.devices = {}
         self._dev_lock = threading.Lock()
         self._dev_sig = None
@@ -1291,6 +1335,7 @@ class DeskBotApp:
         self._apply_wifi_connections()
         self.link.start()
         self.ai.start()
+        self.memory_store.start_scheduler()
         self._refresh_monitors_ui()
         self._schedule_ticks()
         # 首次使用：没有任何语音识别模型时弹窗引导下载（模型不随仓库分发）
@@ -1384,17 +1429,55 @@ class DeskBotApp:
         tab_ctrl = ttk.Frame(nb)
         tab_ai = ttk.Frame(nb)
         tab_cam = ttk.Frame(nb)
+        tab_mem = ttk.Frame(nb)
+        tab_screen = ttk.Frame(nb)
         self.tab_ctrl = tab_ctrl
         self.tab_ai = tab_ai
         self.tab_cam = tab_cam
+        self.tab_mem = tab_mem
+        self.tab_screen = tab_screen
         nb.add(tab_ctrl, text="  控屏与设备连接  ")
-        nb.add(tab_ai, text="  AI 语音对话与 800x600 拍照识物  ")
+        nb.add(tab_ai, text="  AI 语音对话与识物  ")
         nb.add(tab_cam, text="  摄像头实时画面  ")
+        nb.add(tab_mem, text="  🧠 记忆星图与提醒  ")
+        nb.add(tab_screen, text="  🖥 读屏与双轨控电脑  ")
 
         self._build_ctrl_tab(tab_ctrl)
         self._build_ai_tab(tab_ai)
         self._build_cam_tab(tab_cam)
+        self._mem_tab_ui = MemoryStarTab(
+            tab_mem,
+            store=self.memory_store,
+            on_log=self.log,
+            on_test_speak=self.ai.announce_reminder,
+        )
+        self._screen_tab_ui = ScreenControlTab(
+            tab_screen,
+            guard=self.screen_guard,
+            controller=self.computer_ctrl,
+            screen_enabled_var=self.screen_read_enabled_var,
+            ctrl_enabled_var=self.computer_use_enabled_var,
+            l2_auto_var=self.computer_l2_auto_var,
+            on_policy_change=self._persist_cfg,
+            on_log=self.log,
+        )
         nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _on_memory_changed(self):
+        if self._mem_tab_ui is not None:
+            self._post_ui(self._mem_tab_ui.refresh_all)
+
+    def _on_reminder_due(self, item):
+        self.ai.announce_reminder(item.content)
+        self._on_memory_changed()
+        self._post_ui(lambda txt=item.content: self._show_reminder_toast(txt))
+
+    def _show_reminder_toast(self, content: str):
+        try:
+            if self.tray_icon and hasattr(self.tray_icon, "notify"):
+                self.tray_icon.notify(content, "Lumo (哦莫) 定时提醒")
+        except Exception:
+            pass
 
     def _build_ctrl_tab(self, parent):
         pad = {"padx": 8, "pady": 5}
@@ -2444,6 +2527,10 @@ class DeskBotApp:
             },
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "asr_model": self.asr_model_var.get().strip() or "base",
+            "screen_read_enabled": bool(self.screen_read_enabled_var.get()),
+            "screen_whitelist": list(self.screen_guard.whitelist),
+            "computer_use_enabled": bool(self.computer_use_enabled_var.get()),
+            "computer_l2_auto": bool(self.computer_l2_auto_var.get()),
         })
         save_config(self.cfg)
 
@@ -3636,6 +3723,7 @@ class DeskBotApp:
             self.disp.wake_and_restore("退出程序自动恢复")
         except Exception:
             pass
+        self.memory_store.stop_scheduler()
         self.ai.stop()
         self.link.stop()
         if self.tray_icon:

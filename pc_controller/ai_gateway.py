@@ -533,6 +533,30 @@ class AiVoiceGateway:
         self.attention = NaturalAttentionEngine()
         self.tts_mgr = UnifiedTTSManager(log_cb=self.log)
 
+        # v2.0 公共大脑扩展钩子（由 DeskBotApp 注入，不注入时向下完全兼容）
+        self.memory_store = None
+        self.screen_guard = None
+        self.computer_ctrl = None
+        self.on_memory_changed = lambda: None
+
+    def attach_v2_brain(self, memory_store=None, screen_guard=None, computer_ctrl=None, on_memory_changed=None):
+        self.memory_store = memory_store
+        self.screen_guard = screen_guard
+        self.computer_ctrl = computer_ctrl
+        if on_memory_changed:
+            self.on_memory_changed = on_memory_changed
+
+    def announce_reminder(self, reminder_content: str):
+        """定时提醒到点主动播报：推送至当前在线机器人扬声器并在对话区展示。"""
+        text = f"主人，时间到啦，提醒你：{reminder_content}"
+        self.on_chat("ai", f"⏰ {text}")
+        cfg = self.get_cfg()
+        c = self._get_conn("")
+        if c and c.connected:
+            self._enqueue_tts(c.ip, text, cfg, post_state=AI_ST_IDLE)
+        else:
+            self.log(f"[定时提醒] 机器人暂未同网在线，已在电脑端提示：{text}")
+
     def update_gaze_from_heartbeat(self, ip: str, look_now: int, look_peak: int, face_cnt: int, face_area: int):
         self.attention.update_heartbeat_gaze(ip, look_now, look_peak, face_cnt, face_area)
 
@@ -1169,13 +1193,20 @@ class AiVoiceGateway:
         week_cn = ("一", "二", "三", "四", "五", "六", "日")[time.localtime().tm_wday]
         now_str = time.strftime(f"%Y年%m月%d日 %H:%M 星期{week_cn}")
         sys_prompt = (
-            f"你是运行在 ESP32-S3 桌面小机器人上的中文语音助手“小智”（当前真实时间：{now_str}）。"
+            f"你是运行在桌面智能小机器人 Lumo（中文昵称“哦莫”，也兼容旧称“小智”）上的语音伴侣助手（当前真实时间：{now_str}）。"
             "请用自然、亲切、极简的口语回复，**严格不超过35个字**（板子是半双工，说太久用户没法插话），"
             "不要使用任何 Markdown 符号、编号列表或星号。"
             "如果附带了摄像头照片，直接用一句话说出你看到的主要物体并回答用户问题，不要罗列细节。"
             "如果用户的话听不清或无意义，就轻松地问一句“没听清，你再说一遍？”，"
             "绝对不要道歉，不要说“我之前的回答有误”这类话，也不要把语音识别的错字当成用户真的说了那个词。"
         )
+        if self.memory_store is not None:
+            try:
+                mem_ctx = self.memory_store.build_prompt_context(user_text, top_k=3)
+                if mem_ctx:
+                    sys_prompt = sys_prompt + "\n\n" + mem_ctx
+            except Exception:
+                pass
         if extra_system:
             sys_prompt = sys_prompt + "\n\n" + extra_system
         messages = [{"role": "system", "content": sys_prompt}]
@@ -1511,9 +1542,16 @@ class AiVoiceGateway:
                             continue
 
                         # verdict == "REPLY"
-                        if self._needs_vision(text):
-                            # 需要拍照识物：走标准拍照+视觉模型流程
-                            self._process_query(text, with_photo=True, speak=True, target_ip=ip, target_name=name)
+                        handled_v2, reply_v2, screen_sys_v2, _ = self._try_handle_v2_brain_skill(text, cfg)
+                        if handled_v2:
+                            prefix = f"[{name}] " if (name and len(self._conns) > 1) else ""
+                            self.log(f"[Lumo大脑]{prefix}自然感知直接执行: {reply_v2}")
+                            self.on_chat("user", f"{prefix}{text}")
+                            self.on_chat("ai", f"{prefix}{reply_v2}")
+                            self._enqueue_tts(ip, reply_v2, cfg, post_state=AI_ST_IDLE)
+                        elif self._needs_vision(text) or screen_sys_v2:
+                            # 需要拍照识物或授权读屏：走标准流程
+                            self._process_query(text, with_photo=self._needs_vision(text), speak=True, target_ip=ip, target_name=name)
                         else:
                             reply = body or raw_out
                             self._history.append({"role": "user", "content": text})
@@ -1579,6 +1617,61 @@ class AiVoiceGateway:
                 self._busy = False
         threading.Thread(target=_run, daemon=True).start()
 
+    def _try_handle_v2_brain_skill(self, query: str, cfg: dict):
+        """尝试由 v2.0 公共大脑直接处理：定时提醒 / 记忆沉淀 / 白名单授权读屏 / 双轨控电脑。
+
+        返回 (handled: bool, direct_reply: str, extra_sys: str, extra_jpg: bytes)
+        """
+        # 1) 定时提醒自然解析
+        if self.memory_store is not None:
+            try:
+                from memory_graph import parse_chinese_reminder, parse_chinese_memory_save
+                rem = parse_chinese_reminder(query)
+                if rem is not None:
+                    self.memory_store.add_reminder(rem.content, rem.due_at, repeat_rule=rem.repeat_rule)
+                    try:
+                        self.on_memory_changed()
+                    except Exception:
+                        pass
+                    rep_cn = "每天" if rem.repeat_rule == "daily" else ("每周" if rem.repeat_rule == "weekly" else "")
+                    return True, f"好的，已设好{rep_cn}{rem.human_time}提醒你{rem.content}。", "", b""
+
+                mem_txt = parse_chinese_memory_save(query)
+                if mem_txt:
+                    self.memory_store.add_memory(mem_txt)
+                    try:
+                        self.on_memory_changed()
+                    except Exception:
+                        pass
+                    return True, "记住啦，已经存进我的记忆星图里了。", "", b""
+            except Exception as e:
+                self.log(f"[记忆星图] 意图处理异常: {e}")
+
+        # 2) UIA / 视觉双轨控电脑
+        if self.computer_ctrl is not None and self.computer_ctrl.enabled:
+            try:
+                from computer_use import parse_natural_computer_command
+                act = parse_natural_computer_command(query)
+                if act is not None:
+                    res = self.computer_ctrl.execute_action(act)
+                    return True, res.message, "", b""
+            except Exception as e:
+                self.log(f"[控电脑] 执行异常: {e}")
+
+        # 3) 白名单授权读屏（用户明确问电脑屏幕内容/消息汇总）
+        screen_kw = ("看看我屏幕", "看我屏幕", "读一下屏幕", "屏幕上", "电脑屏幕", "总结一下消息", "汇总一下消息", "当前窗口")
+        if self.screen_guard is not None and any(k in (query or "") for k in screen_kw):
+            res = self.screen_guard.read_authorized_window(include_screenshot=False)
+            if not res.ok:
+                return True, res.error, "", b""
+            extra_sys = (
+                "以下是经过主人白名单授权并脱敏后的电脑屏幕窗口文本摘要，请用一句简短口语帮主人概括重点：\n"
+                + res.text_summary
+            )
+            return False, "", extra_sys, res.jpeg_bytes
+
+        return False, "", "", b""
+
     def _process_query(self, query: str, with_photo: bool, speak: bool, target_ip: str = "", target_name: str = ""):
         cfg = self.get_cfg()
         c = self._get_conn(target_ip)
@@ -1588,8 +1681,21 @@ class AiVoiceGateway:
 
         self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_THINKING]))
 
-        jpg_bytes = b""
-        if with_photo:
+        # v2.0 公共大脑技能优先路由（设提醒 / 记入星图 / 控电脑 / 授权读屏）
+        handled, direct_reply, screen_sys, screen_jpg = self._try_handle_v2_brain_skill(query, cfg)
+        if handled:
+            self.on_chat("user", f"{prefix}{query}")
+            self.log(f"[Lumo大脑]{prefix}直接执行: {direct_reply}")
+            self.on_chat("ai", f"{prefix}{direct_reply}")
+            if speak and c and c.connected:
+                self._enqueue_tts(ip, direct_reply, cfg, post_state=AI_ST_IDLE)
+            else:
+                self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
+            self._followup_until[ip] = time.time() + 18.0
+            return
+
+        jpg_bytes = screen_jpg
+        if with_photo and not jpg_bytes:
             if c and c.connected:
                 self.log(f"[视觉]{prefix}正在请求抓拍照片...")
                 self.on_chat("sys", f"{prefix}正在抓拍画面...")
@@ -1601,11 +1707,11 @@ class AiVoiceGateway:
             else:
                 self.on_chat("sys", "设备未连 Wi-Fi 语音通道，无法抓拍照片，改为纯文本对话")
 
-        tag = " [附照片]" if jpg_bytes else ""
+        tag = " [授权读屏]" if screen_sys else (" [附照片]" if jpg_bytes else "")
         self.on_chat("user", f"{prefix}{query}{tag}")
 
         t0 = time.time()
-        reply = self._call_llm(query, jpg_bytes, cfg)
+        reply = self._call_llm(query, jpg_bytes, cfg, extra_system=screen_sys)
         dt = time.time() - t0
         self.log(f"[AI]{prefix}({dt:.1f}s) 回复: {reply}")
         self.on_chat("ai", f"{prefix}{reply}")

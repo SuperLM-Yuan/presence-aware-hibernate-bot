@@ -30,11 +30,18 @@ pc_controller/snapshots/
 # 语音识别模型（体积太大，程序会在首次使用/切换时自动下载）
 pc_controller/models/
 
-# 本机配置里有明文 API Key，绝对不能进公开仓库！
+# 本机配置里有明文 API Key 与个人记忆数据，绝对不能进公开仓库！
 # 克隆后复制 config.example.json 改名为 config.json 再填自己的 Key。
 pc_controller/config.json
 pc_controller/config.json.bak
 pc_controller/voiceprints.json
+pc_controller/lumo_memory.db
+pc_controller/lumo_memory.db-*
+pc_controller/skill_cache.json
+lumo_dock/dock_firmware/build/
+lumo_dock/android_app/.gradle/
+lumo_dock/android_app/build/
+lumo_dock/android_app/app/build/
 
 # ============================================================
 # 出厂固件备份（7MB，含整机原始镜像，不随开源仓库分发）
