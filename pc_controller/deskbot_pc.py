@@ -57,14 +57,20 @@ from ai_gateway import (
     APP_DIR,
     ASR_MODEL_CHOICES,
     ASR_MODEL_SIZE_MB,
+    DEFAULT_TTS_PROVIDER,
+    TTS_PROVIDERS,
     TTS_VOICES,
     AiVoiceGateway,
     asr_model_dir,
     asr_model_ready,
     download_asr_model,
     find_same_subnet_local_ip,
+    get_provider_defaults,
+    get_provider_voices,
     list_ollama_models,
     list_real_ipv4_interfaces,
+    provider_id_to_label,
+    provider_label_to_id,
 )
 from voiceprint import (
     download_voiceprint_model,
@@ -129,14 +135,19 @@ def load_config():
         "ai_base_url": p["base_url"],
         "ai_api_key": p["api_key"],
         "ai_model": p["model"],
-        "wake_words": "小智,你好小智,机器人",
+        "wake_words": "哦莫,Lumo,小智,你好小智,机器人",
         "free_talk": False,
         "dialog_mode": "natural",
         "vp_threshold": 0.48,
         "vp_strict_owner": False,
         "allow_clarify": True,
         "gaze_boost": True,
-        "tts_voice": "zh-CN-XiaoxiaoNeural",
+        "tts_provider": DEFAULT_TTS_PROVIDER,
+        "tts_api_key": "",
+        "tts_base_url": "",
+        "tts_model": "",
+        "tts_provider_keys": {},
+        "tts_voice": TTS_VOICES[0][0],
         "tts_volume": 0.85,
         "asr_model": "base",
     }
@@ -1180,7 +1191,16 @@ class DeskBotApp:
         self.cam_fps_var = tk.StringVar(value="流畅 (5 FPS)")
         self.cam_mirror_var = tk.BooleanVar(value=True)
         self.cam_auto_var = tk.BooleanVar(value=True)
-        self.tts_voice_label_var = tk.StringVar(value=self._voice_id_to_label(self.cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")))
+        init_tts_pid = str(self.cfg.get("tts_provider") or DEFAULT_TTS_PROVIDER)
+        init_tts_def = get_provider_defaults(init_tts_pid)
+        self._tts_provider_keys = dict(self.cfg.get("tts_provider_keys") or {})
+        self.tts_provider_label_var = tk.StringVar(value=provider_id_to_label(init_tts_pid))
+        self.tts_api_key_var = tk.StringVar(value=str(self.cfg.get("tts_api_key") or self._tts_provider_keys.get(init_tts_pid, "")))
+        self.tts_base_url_var = tk.StringVar(value=str(self.cfg.get("tts_base_url") or init_tts_def["base_url"]))
+        self.tts_model_var = tk.StringVar(value=str(self.cfg.get("tts_model") or init_tts_def["model"]))
+        self.tts_voice_label_var = tk.StringVar(
+            value=self._voice_id_to_label(self.cfg.get("tts_voice", ""), init_tts_pid)
+        )
         self.asr_model_var = tk.StringVar(value=self.cfg.get("asr_model", "base"))
         self.manual_input_var = tk.StringVar(value="")
         self._snap_photo_ref = None
@@ -1276,17 +1296,35 @@ class DeskBotApp:
         # 首次使用：没有任何语音识别模型时弹窗引导下载（模型不随仓库分发）
         self.root.after(1800, self._check_first_run_model)
 
-    def _voice_id_to_label(self, vid):
-        for k, label in TTS_VOICES:
+    def _current_tts_pid(self) -> str:
+        return provider_label_to_id(self.tts_provider_label_var.get())
+
+    def _voice_id_to_label(self, vid, pid: str = ""):
+        pid = pid or (self._current_tts_pid() if hasattr(self, "tts_provider_label_var") else DEFAULT_TTS_PROVIDER)
+        voices = get_provider_voices(pid)
+        if pid == "kokoro_local":
+            from kokoro_tts import normalize_voice_id
+            vid = normalize_voice_id(vid)
+        vid = (vid or "").strip()
+        for k, label in voices:
             if k == vid:
                 return f"{label} [{k}]"
-        return f"{TTS_VOICES[0][1]} [{TTS_VOICES[0][0]}]"
+        if vid and pid in ("qwen_tts", "doubao_tts", "openai_compat") and not vid.startswith(("kokoro_", "zh-CN-")):
+            return vid
+        return f"{voices[0][1]} [{voices[0][0]}]"
 
-    def _voice_label_to_id(self, label):
-        for k, lbl in TTS_VOICES:
-            if k in label or lbl in label:
+    def _voice_label_to_id(self, label, pid: str = ""):
+        pid = pid or (self._current_tts_pid() if hasattr(self, "tts_provider_label_var") else DEFAULT_TTS_PROVIDER)
+        voices = get_provider_voices(pid)
+        s = (label or "").strip()
+        if "[" in s and s.endswith("]"):
+            inner = s[s.rfind("[") + 1:-1].strip()
+            if inner:
+                return inner
+        for k, lbl in voices:
+            if s == k or s == lbl or k in s or lbl in s:
                 return k
-        return "zh-CN-XiaoxiaoNeural"
+        return s or voices[0][0]
 
     def _post_ui(self, fn, delay_ms: int = 0):
         """线程安全地投递任务到 Tkinter 主线程，绝不在后台线程调用 self.root.after()！"""
@@ -1325,6 +1363,10 @@ class DeskBotApp:
             "vp_strict_owner": bool(self.vp_strict_owner_var.get()),
             "allow_clarify": bool(self.allow_clarify_var.get()),
             "gaze_boost": bool(self.gaze_boost_var.get()),
+            "tts_provider": self._current_tts_pid(),
+            "tts_api_key": self.tts_api_key_var.get().strip(),
+            "tts_base_url": self.tts_base_url_var.get().strip(),
+            "tts_model": self.tts_model_var.get().strip(),
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "tts_volume": float(self.cfg.get("tts_volume", 0.85)),
             "asr_model": self.asr_model_var.get().strip() or "base",
@@ -1597,14 +1639,46 @@ class DeskBotApp:
 
         r_v = ttk.Frame(frm_m)
         r_v.pack(fill="x", pady=3)
-        ttk.Label(r_v, text="播报音色:").pack(side="left")
-        voice_labels = [f"{lbl} [{vid}]" for vid, lbl in TTS_VOICES]
-        ttk.Combobox(r_v, textvariable=self.tts_voice_label_var, values=voice_labels, width=34, state="readonly").pack(side="left", padx=4)
-        ttk.Label(r_v, text="本地语音识别模型:").pack(side="left", padx=(10, 0))
-        self.cmb_asr = ttk.Combobox(r_v, textvariable=self.asr_model_var, values=ASR_MODEL_CHOICES,
-                                    width=8, state="readonly")
+        ttk.Label(r_v, text="语音合成(TTS):").pack(side="left")
+        provider_labels = [lbl for _pid, lbl in TTS_PROVIDERS]
+        self.cmb_tts_provider = ttk.Combobox(
+            r_v, textvariable=self.tts_provider_label_var, values=provider_labels, width=36, state="readonly"
+        )
+        self.cmb_tts_provider.pack(side="left", padx=4)
+        self.cmb_tts_provider.bind("<<ComboboxSelected>>", self._on_tts_provider_change)
+
+        ttk.Label(r_v, text="音色:").pack(side="left", padx=(6, 0))
+        init_voices = [f"{lbl} [{vid}]" for vid, lbl in get_provider_voices(self._current_tts_pid())]
+        self.cmb_tts_voice = ttk.Combobox(
+            r_v, textvariable=self.tts_voice_label_var, values=init_voices, width=30
+        )
+        self.cmb_tts_voice.pack(side="left", padx=4)
+        self.cmb_tts_voice.bind("<<ComboboxSelected>>", lambda _e: self._persist_cfg())
+        ttk.Button(r_v, text="试听", width=6, command=self._test_tts_voice).pack(side="left", padx=2)
+
+        r_v2 = ttk.Frame(frm_m)
+        r_v2.pack(fill="x", pady=2)
+        ttk.Label(r_v2, text="TTS Key:").pack(side="left")
+        ttk.Entry(r_v2, textvariable=self.tts_api_key_var, width=24, show="*").pack(side="left", padx=4)
+        ttk.Label(r_v2, text="TTS模型/集群:").pack(side="left", padx=(4, 0))
+        ttk.Entry(r_v2, textvariable=self.tts_model_var, width=20).pack(side="left", padx=4)
+        ttk.Label(r_v2, text="识别模型:").pack(side="left", padx=(6, 0))
+        self.cmb_asr = ttk.Combobox(r_v2, textvariable=self.asr_model_var, values=ASR_MODEL_CHOICES,
+                                    width=7, state="readonly")
         self.cmb_asr.pack(side="left", padx=4)
         self.cmb_asr.bind("<<ComboboxSelected>>", self._on_asr_model_change)
+
+        r_v3 = ttk.Frame(frm_m)
+        r_v3.pack(fill="x", pady=(1, 2))
+        ttk.Label(r_v3, text="TTS接口URL:").pack(side="left")
+        ttk.Entry(r_v3, textvariable=self.tts_base_url_var, width=48).pack(side="left", padx=4)
+        self.lbl_tts_hint = ttk.Label(
+            r_v3,
+            text=get_provider_defaults(self._current_tts_pid())["key_hint"],
+            font=("微软雅黑", 8),
+            foreground="#64748b",
+        )
+        self.lbl_tts_hint.pack(side="left", padx=6)
 
         # 3. 互动对话区 + 800x600 高清抓拍预览
         frm_body = ttk.Frame(parent)
@@ -1892,6 +1966,33 @@ class DeskBotApp:
                     messagebox.showinfo("未检测到 Ollama", "当前未检测到本机运行 Ollama。\n\n你可以：\n1. 在上方下拉选择【智谱 GLM-4V-Flash】或【通义千问】填入免费 API Key；\n2. 或安装 Ollama 后运行 ollama pull qwen2.5vl:7b（5070 Ti 本地秒答！）。")
             self._post_ui(_ui)
         self._run_async(_work)
+
+    def _on_tts_provider_change(self, _evt=None):
+        # 切换前先把旧供应商的 Key 记下来，来回切换时不丢 Key
+        old_pid = str(self.cfg.get("tts_provider") or DEFAULT_TTS_PROVIDER)
+        old_key = self.tts_api_key_var.get().strip()
+        if old_pid and old_key:
+            self._tts_provider_keys[old_pid] = old_key
+
+        pid = self._current_tts_pid()
+        info = get_provider_defaults(pid)
+        self.tts_base_url_var.set(info["base_url"])
+        self.tts_model_var.set(info["model"])
+        self.tts_api_key_var.set(self._tts_provider_keys.get(pid, ""))
+
+        voices = info["voices"]
+        vlabels = [f"{lbl} [{vid}]" for vid, lbl in voices]
+        if hasattr(self, "cmb_tts_voice"):
+            self.cmb_tts_voice["values"] = vlabels
+        self.tts_voice_label_var.set(vlabels[0] if vlabels else "")
+        if hasattr(self, "lbl_tts_hint"):
+            self.lbl_tts_hint.config(text=info["key_hint"])
+        self._persist_cfg()
+        self.log(f"[TTS] 已切换语音合成供应商: {provider_id_to_label(pid)}")
+
+    def _test_tts_voice(self):
+        self._persist_cfg()
+        self.ai.test_tts_async("你好呀，我是哦莫，很高兴认识你！")
 
     def _save_ai_cfg(self):
         self._persist_cfg()
@@ -2333,6 +2434,14 @@ class DeskBotApp:
             "vp_strict_owner": bool(self.vp_strict_owner_var.get()),
             "allow_clarify": bool(self.allow_clarify_var.get()),
             "gaze_boost": bool(self.gaze_boost_var.get()),
+            "tts_provider": self._current_tts_pid(),
+            "tts_api_key": self.tts_api_key_var.get().strip(),
+            "tts_base_url": self.tts_base_url_var.get().strip(),
+            "tts_model": self.tts_model_var.get().strip(),
+            "tts_provider_keys": {
+                **self._tts_provider_keys,
+                **({self._current_tts_pid(): self.tts_api_key_var.get().strip()} if self.tts_api_key_var.get().strip() else {}),
+            },
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "asr_model": self.asr_model_var.get().strip() or "base",
         })
