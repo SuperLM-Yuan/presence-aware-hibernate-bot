@@ -1,0 +1,1281 @@
+# -*- coding: utf-8 -*-
+"""
+Lumo (哦莫) v2.0 现代桌面应用统一后台服务层 (Headless Backend Service)
+--------------------------------------------------------------------
+100% 复用既有核心模块（TriLinkManager / AiVoiceGateway / MemoryGraphStore /
+WhitelistScreenGuard / DualTrackComputerController / DisplayController），
+彻底解耦 Tkinter，向现代 WebView2 前端提供统一的状态快照、指令执行与 SSE 实时事件流。
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from ai_gateway import (
+    AI_PRESETS,
+    AiVoiceGateway,
+    DEFAULT_TTS_PROVIDER,
+    TTS_PROVIDERS,
+    TTS_VOICES,
+    find_same_subnet_local_ip,
+    get_provider_defaults,
+    get_provider_voices,
+)
+from computer_use import (
+    ControlAction,
+    DualTrackComputerController,
+    detect_gpu_accel_status,
+)
+from deskbot_pc import (
+    APP_DIR,
+    APP_NAME,
+    CONFIG_PATH,
+    DisplayController,
+    ES_DISPLAY_REQUIRED,
+    ES_SYSTEM_REQUIRED,
+    INPUT,
+    MONITOR_OFF,
+    MONITOR_ON,
+    MOUSEEVENTF_MOVE,
+    MOUSEINPUT,
+    REG_RUN_KEY,
+    SC_MONITORPOWER,
+    TriLinkManager,
+    WM_SYSCOMMAND,
+    deskbot_key,
+    get_autostart_enabled,
+    get_pc_idle_seconds,
+    kernel32,
+    load_config,
+    robot_from_packet,
+    save_config,
+    user32,
+)
+import winreg
+from memory_graph import MEMORY_CATEGORIES, MemoryGraphStore, parse_chinese_reminder
+from screen_guard import DEFAULT_SCREEN_WHITELIST, WhitelistScreenGuard
+
+HWND_BROADCAST = 0xFFFF
+
+
+def set_lumo_autostart_enabled(enable: bool):
+    """写入/移除 Windows 当前用户开机自启（打包 exe 直接启动 Lumo.exe --minimized）。"""
+    if getattr(sys, "frozen", False):
+        cmd = f'"{os.path.abspath(sys.executable)}" --minimized'
+    else:
+        entry = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lumo_desktop.py")
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = sys.executable
+        cmd = f'"{pyw}" "{entry}" --minimized'
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enable:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+
+
+class HeadlessDisplayController(DisplayController):
+    """无主窗口 Tkinter 依赖的多屏 DDC/CI 与安全极黑息屏控制器。"""
+
+    def __init__(self, log_fn: Callable[[str], None]):
+        super().__init__(root=None, log_fn=log_fn, post_ui_fn=lambda fn: fn())
+        self._blank_stop_ev = threading.Event()
+        self._blank_thread: Optional[threading.Thread] = None
+
+    def _show_blackout(self):
+        if self._blank_thread is not None and self._blank_thread.is_alive():
+            return
+        self._blank_stop_ev.clear()
+
+        def _tk_blackout():
+            try:
+                import tkinter as tk
+                r = tk.Tk()
+                vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+                vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+                vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+                vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+                r.overrideredirect(True)
+                r.configure(bg="black")
+                r.attributes("-topmost", True)
+                r.geometry(f"{vw}x{vh}+{vx}+{vy}")
+                r.config(cursor="none")
+
+                def _wake(_e=None):
+                    self._blank_stop_ev.set()
+                    threading.Thread(
+                        target=self.wake_and_restore,
+                        args=("键鼠点击唤醒",),
+                        daemon=True,
+                    ).start()
+
+                r.bind("<Key>", _wake)
+                r.bind("<Button>", _wake)
+                r.focus_force()
+
+                def _poll():
+                    if self._blank_stop_ev.is_set():
+                        try:
+                            r.destroy()
+                        except Exception:
+                            pass
+                        return
+                    r.after(120, _poll)
+
+                r.after(120, _poll)
+                r.mainloop()
+            except Exception:
+                pass
+
+        self._blank_thread = threading.Thread(target=_tk_blackout, daemon=True, name="lumo_blackout")
+        self._blank_thread.start()
+
+    def _hide_blackout(self):
+        self._blank_stop_ev.set()
+
+    def turn_off_monitors(self):
+        if self.is_screen_off:
+            return
+        if not self.is_dimmed:
+            self.dim_monitors(0)
+        self.is_screen_off = True
+        if self.off_mode == "safe_black":
+            self.log("[控屏] 离开超阈值 → 启用【安全极黑模式】(双屏0%亮度+纯黑幕布)")
+            self._show_blackout()
+        else:
+            self.log("[控屏] 离开超阈值 → 单次发送【硬件断电息屏】")
+            time.sleep(0.35)
+            user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF)
+
+    def wake_and_restore(self, reason="检测到人脸"):
+        if not (self.is_dimmed or self.is_screen_off):
+            return
+        was_hw_off = self.is_screen_off and (self.off_mode == "hw_power_off")
+        self.is_screen_off = False
+        self.is_dimmed = False
+        self._hide_blackout()
+        if was_hw_off:
+            self.log(f"[控屏] {reason} → 唤醒硬件显示器...")
+            kernel32.SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+            for dx in (1, -1):
+                inp = INPUT()
+                inp.type = 0
+                inp.u.mi = MOUSEINPUT(dx, 0, 0, MOUSEEVENTF_MOVE, 0, None)
+                user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+                time.sleep(0.03)
+            user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_ON)
+            time.sleep(1.5)
+        else:
+            self.log(f"[控屏] {reason} → 立即恢复双屏亮度")
+        if self.saved_brightness:
+            res = self.set_all_brightness(self.saved_brightness)
+            self.log(f"[控屏] 已精准恢复原亮度 {self.saved_brightness} | {res}")
+            self.saved_brightness.clear()
+
+
+class LumoBackendService:
+    """Lumo (哦莫) v2.0 现代桌面应用统一后端服务。"""
+
+    def __init__(self, on_tray_state: Optional[Callable[[Tuple[int, int, int], str], None]] = None):
+        self.on_tray_state = on_tray_state or (lambda _c, _t: None)
+        self.cfg: Dict[str, Any] = load_config()
+        self._cfg_lock = threading.Lock()
+        self._running = True
+
+        # SSE 事件广播订阅者
+        self._sse_lock = threading.Lock()
+        self._sse_subs: List[queue.Queue] = []
+
+        # 运行日志 / 对话记录 / 遥测缓存
+        self._logs_lock = threading.Lock()
+        self._logs: List[str] = []
+        self._chats: List[Dict[str, str]] = []
+        self._last_snapshot_b64: str = ""
+        self._last_snapshot_ts: str = ""
+        self._last_attention: Dict[str, Any] = {}
+        self._ai_status_text: str = "等待设备连入 Wi-Fi / 手机热点..."
+        self._ai_status_color: str = "muted"
+        self._presence_text: str = "等待设备连接..."
+        self._presence_state: str = "offline"
+        self._monitors_info: List[Dict[str, Any]] = []
+        self._vp_state: Dict[str, Any] = {"active": False}
+        self._cuda_install_state: Dict[str, Any] = {"running": False, "status": ""}
+
+        # 摄像头实时拉流
+        self._cam_running = False
+        self._cam_lock = threading.Lock()
+        self._cam_frame_jpg: bytes = b""
+        self._cam_fps: float = 0.0
+        self._cam_res: str = ""
+
+        # 安全确认弹窗挂起队列 (WebView 内置 L2/L3 弹窗)
+        self._confirm_lock = threading.Lock()
+        self._pending_confirm: Optional[Dict[str, Any]] = None
+        self._confirm_evt = threading.Event()
+        self._confirm_result = False
+
+        # 多设备注册表
+        self._dev_lock = threading.Lock()
+        self.devices: Dict[str, Dict[str, Any]] = {}
+        self.wifi_connected_ids: set[str] = set()
+        self.primary_id: str = str(self.cfg.get("active_id") or "")
+        self._auto_ble_try_t: Dict[str, float] = {}
+        self._auto_ble_off_timers: Dict[str, float] = {}
+        self._saved_wifi_devs: Dict[str, Dict[str, Any]] = {}
+        self._load_saved_devices()
+
+        # 硬件控屏 & 三通道连接
+        self.disp = HeadlessDisplayController(self.log)
+        self.disp.off_mode = self.cfg.get("off_mode", "safe_black")
+        self.paused = False
+
+        self.link = TriLinkManager(
+            on_message=self._on_device_message,
+            on_status=self._on_link_status,
+            log_fn=self.log,
+            on_presence=self._on_robot_seen,
+            on_ble=self._on_ble_device_found,
+            on_ble_state=self._on_ble_state_change,
+        )
+
+        # AI 语音网关
+        self.ai = AiVoiceGateway(
+            get_cfg_fn=self._snapshot_cfg,
+            on_log=self.log,
+            on_status=self._on_ai_status,
+            on_chat=self._on_ai_chat,
+            on_snapshot=self._on_ai_snapshot,
+            on_attention=self._on_ai_attention,
+            on_voice_ready=self._on_ai_voice_ready,
+        )
+
+        # v2.0 公共大脑三大核心
+        self.memory_store = MemoryGraphStore(
+            db_path=os.path.join(APP_DIR, "lumo_memory.db"),
+            on_log=self.log,
+            on_reminder_due=self._on_reminder_due,
+        )
+        self.screen_guard = WhitelistScreenGuard(
+            whitelist=list(self.cfg.get("screen_whitelist") or DEFAULT_SCREEN_WHITELIST),
+            enabled=bool(self.cfg.get("screen_read_enabled", False)),
+            allow_all=bool(self.cfg.get("screen_allow_all", False)),
+            on_log=self.log,
+        )
+        self.computer_ctrl = DualTrackComputerController(
+            screen_guard=self.screen_guard,
+            cache_path=os.path.join(APP_DIR, "skill_cache.json"),
+            get_cfg_fn=self._snapshot_cfg,
+            confirm_fn=self._ask_confirm_via_webview,
+            on_log=self.log,
+        )
+        self.computer_ctrl.set_policy(
+            enabled=bool(self.cfg.get("computer_use_enabled", False)),
+            allow_l2_auto=bool(self.cfg.get("computer_l2_auto", False)),
+        )
+        self.computer_ctrl.set_accel_policy(
+            speculative_prewarm=bool(self.cfg.get("computer_prewarm_ocr", True)),
+            gpu_ocr_enabled=bool(self.cfg.get("computer_gpu_ocr", False)),
+            local_vlm_enabled=bool(self.cfg.get("computer_local_vlm_enabled", False)),
+            local_vlm_model=str(self.cfg.get("computer_local_vlm_model", "") or ""),
+            visual_max_steps=max(4, min(25, int(self.cfg.get("computer_visual_max_steps", 12) or 12))),
+        )
+        self.ai.attach_v2_brain(
+            memory_store=self.memory_store,
+            screen_guard=self.screen_guard,
+            computer_ctrl=self.computer_ctrl,
+            on_memory_changed=lambda: self._emit("memory_changed", {}),
+        )
+
+        self._watchdog_thread: Optional[threading.Thread] = None
+
+    # ---------------- 生命周期 ----------------
+    def start(self):
+        self.log(f"[系统] {APP_NAME} 现代桌面工作台已启动")
+        self.link.start()
+        self.ai.start()
+        self.memory_store.start_scheduler()
+        self._apply_saved_wifi_targets()
+        self._watchdog_thread = threading.Thread(target=self._background_loop, daemon=True, name="lumo_bg_tick")
+        self._watchdog_thread.start()
+        threading.Thread(target=self.refresh_monitors, daemon=True).start()
+
+    def stop(self):
+        self._running = False
+        self._cam_running = False
+        try:
+            self.disp._hide_blackout()
+        except Exception:
+            pass
+        try:
+            self.memory_store.stop_scheduler()
+        except Exception:
+            pass
+        try:
+            self.ai.stop()
+        except Exception:
+            pass
+        try:
+            self.link.stop()
+        except Exception:
+            pass
+
+    # ---------------- SSE 实时广播 ----------------
+    def subscribe_sse(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=200)
+        with self._sse_lock:
+            self._sse_subs.append(q)
+        return q
+
+    def unsubscribe_sse(self, q: queue.Queue):
+        with self._sse_lock:
+            if q in self._sse_subs:
+                self._sse_subs.remove(q)
+
+    def _emit(self, event: str, data: Any):
+        msg = (event, data)
+        with self._sse_lock:
+            dead = []
+            for q in self._sse_subs:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(msg)
+                    except Exception:
+                        dead.append(q)
+            for d in dead:
+                if d in self._sse_subs:
+                    self._sse_subs.remove(d)
+
+    def log(self, msg: str):
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        with self._logs_lock:
+            self._logs.append(line)
+            if len(self._logs) > 600:
+                self._logs = self._logs[-600:]
+        self._emit("log", {"line": line})
+
+    def _snapshot_cfg(self) -> Dict[str, Any]:
+        with self._cfg_lock:
+            return dict(self.cfg)
+
+    def _persist_cfg(self):
+        with self._cfg_lock:
+            self.cfg["active_id"] = self.primary_id
+            self.cfg["screen_whitelist"] = list(self.screen_guard.whitelist)
+            self.cfg["devices"] = self._export_saved_devices()
+            save_config(self.cfg)
+
+    # ---------------- 配置与元数据 ----------------
+    def get_metadata(self) -> Dict[str, Any]:
+        presets = []
+        for name, item in AI_PRESETS.items():
+            if isinstance(item, dict):
+                models = list(item.get("models") or [])
+                def_m = str(item.get("model") or "")
+                if def_m and def_m not in models:
+                    models.insert(0, def_m)
+                presets.append({
+                    "name": name,
+                    "url": item.get("base_url") or item.get("url") or "",
+                    "default_model": def_m,
+                    "models": models,
+                })
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                models = list(item[1]) if isinstance(item[1], (list, tuple)) else [str(item[1])]
+                presets.append({"name": name, "url": str(item[0]), "default_model": models[0] if models else "", "models": models})
+        tts_provs = []
+        for pid, label in TTS_PROVIDERS:
+            voices = [{"id": vid, "label": vlbl} for vid, vlbl in get_provider_voices(pid)]
+            defs = get_provider_defaults(pid)
+            tts_provs.append({
+                "id": pid,
+                "label": label,
+                "voices": voices,
+                "defaults": defs,
+            })
+        return {
+            "app_name": APP_NAME,
+            "ai_presets": presets,
+            "tts_providers": tts_provs,
+            "asr_models": ["tiny", "base", "small", "medium"],
+            "memory_categories": {
+                k: {"label": v[0], "color": v[1]} for k, v in MEMORY_CATEGORIES.items()
+            },
+        }
+
+    def get_state(self) -> Dict[str, Any]:
+        cfg = self._snapshot_cfg()
+        with self._logs_lock:
+            logs_tail = list(self._logs[-160:])
+            chats_tail = list(self._chats[-80:])
+        return {
+            "cfg": cfg,
+            "autostart": get_autostart_enabled(),
+            "paused": self.paused,
+            "presence_text": self._presence_text,
+            "presence_state": self._presence_state,
+            "ai_status_text": self._ai_status_text,
+            "ai_status_color": self._ai_status_color,
+            "ai_connected": bool(self.ai.connected),
+            "devices": self.list_devices_snapshot(),
+            "monitors": list(self._monitors_info),
+            "usb_port": self.link.usb_port_name or self.link.preferred_port or "AUTO",
+            "attention": dict(self._last_attention),
+            "voiceprint": {
+                "engine": self.ai.voiceprint.engine_label(),
+                "enrolled": self.ai.voiceprint.is_enrolled(),
+                "samples": self.ai.voiceprint.sample_count(),
+                "wizard": dict(self._vp_state),
+            },
+            "snapshot_b64": self._last_snapshot_b64,
+            "snapshot_ts": self._last_snapshot_ts,
+            "cam_running": self._cam_running,
+            "cam_fps": round(self._cam_fps, 1),
+            "cam_res": self._cam_res,
+            "screen_whitelist": list(self.screen_guard.whitelist),
+            "skill_cache_count": self.computer_ctrl.cache_count(),
+            "pending_confirm": self._pending_confirm,
+            "cuda_install": dict(self._cuda_install_state),
+            "logs": logs_tail,
+            "chats": chats_tail,
+        }
+
+    def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        old_asr = self.cfg.get("asr_model", "small")
+        with self._cfg_lock:
+            for k, v in patch.items():
+                if k == "autostart":
+                    set_lumo_autostart_enabled(bool(v))
+                    continue
+                if k == "paused":
+                    self.paused = bool(v)
+                    continue
+                self.cfg[k] = v
+
+            # 保存每个服务商独立的 API Key，切换供应商不丢 Key
+            ai_preset = self.cfg.get("ai_preset", "")
+            ai_key = str(self.cfg.get("ai_api_key") or "").strip()
+            if ai_preset and ai_key:
+                ak_map = dict(self.cfg.get("ai_provider_keys") or {})
+                ak_map[ai_preset] = ai_key
+                self.cfg["ai_provider_keys"] = ak_map
+
+            tts_pid = self.cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
+            tts_key = str(self.cfg.get("tts_api_key") or "").strip()
+            if tts_pid and tts_key:
+                tk_map = dict(self.cfg.get("tts_provider_keys") or {})
+                tk_map[tts_pid] = tts_key
+                self.cfg["tts_provider_keys"] = tk_map
+
+            self.disp.off_mode = self.cfg.get("off_mode", "safe_black")
+
+            wl = self.cfg.get("screen_whitelist")
+            if isinstance(wl, str):
+                wl = [x.strip().lower() for x in wl.split(",") if x.strip()]
+            elif not isinstance(wl, list):
+                wl = list(self.screen_guard.whitelist)
+
+            self.screen_guard.set_policy(
+                enabled=bool(self.cfg.get("screen_read_enabled", False)),
+                whitelist=wl,
+                allow_all=bool(self.cfg.get("screen_allow_all", False)),
+            )
+            self.computer_ctrl.set_policy(
+                enabled=bool(self.cfg.get("computer_use_enabled", False)),
+                allow_l2_auto=bool(self.cfg.get("computer_l2_auto", False)),
+            )
+            self.computer_ctrl.set_accel_policy(
+                speculative_prewarm=bool(self.cfg.get("computer_prewarm_ocr", True)),
+                gpu_ocr_enabled=bool(self.cfg.get("computer_gpu_ocr", False)),
+                local_vlm_enabled=bool(self.cfg.get("computer_local_vlm_enabled", False)),
+                local_vlm_model=str(self.cfg.get("computer_local_vlm_model", "") or ""),
+                visual_max_steps=max(4, min(25, int(self.cfg.get("computer_visual_max_steps", 12) or 12))),
+            )
+
+        self._persist_cfg()
+        new_asr = self.cfg.get("asr_model", "small")
+        if new_asr != old_asr:
+            self.ai.reload_asr(new_asr)
+
+        if any(k in patch for k in ("dim_sec", "off_sec", "min_bright")):
+            self.sync_thresholds_to_devices()
+
+        self._emit("state_dirty", {"reason": "settings"})
+        return {"ok": True, "cfg": self._snapshot_cfg()}
+
+    # ---------------- 设备管理 / Wi-Fi / BLE / 控屏 ----------------
+    def _load_saved_devices(self):
+        for item in (self.cfg.get("devices") or []):
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("id") or "").strip()
+            if not did:
+                continue
+            self.devices[did] = {
+                "id": did,
+                "name": str(item.get("name") or did),
+                "alias": str(item.get("note") or item.get("alias") or ""),
+                "ip": str(item.get("ip") or ""),
+                "ble_addr": str(item.get("ble_address") or item.get("ble_addr") or ""),
+                "wifi_ssid": str(item.get("ssid") or item.get("wifi_ssid") or ""),
+                "last_seen": 0.0,
+                "ble_seen": 0.0,
+                "online_wifi": False,
+                "ble_connected": False,
+                "state": "",
+                "faces": 0,
+                "occ": 0,
+                "look": 0,
+                "wifi_diag": "",
+            }
+            if item.get("ip"):
+                self._saved_wifi_devs[did] = self.devices[did]
+
+    def _export_saved_devices(self) -> List[Dict[str, str]]:
+        out = []
+        with self._dev_lock:
+            for d in self.devices.values():
+                out.append({
+                    "id": d["id"],
+                    "name": d.get("name") or d["id"],
+                    "note": d.get("alias") or "",
+                    "alias": d.get("alias") or "",
+                    "ip": d.get("ip") or "",
+                    "ble_address": d.get("ble_addr") or "",
+                    "ssid": d.get("wifi_ssid") or "",
+                })
+        return out
+
+    def _apply_saved_wifi_targets(self):
+        ips = []
+        with self._dev_lock:
+            for did, d in self.devices.items():
+                ip = d.get("ip") or ""
+                if ip and ip != "0.0.0.0":
+                    ips.append(ip)
+                    if not self.primary_id:
+                        self.primary_id = did
+        if ips:
+            self.link.set_probe_ips(ips)
+        self._refresh_wifi_routes()
+
+    def list_devices_snapshot(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        out = []
+        with self._dev_lock:
+            for did, d in self.devices.items():
+                wifi_live = (now - float(d.get("last_seen", 0.0))) < 12.0 and bool(d.get("ip"))
+                tcp_live = bool(d.get("ip")) and self.ai.is_tcp_alive(d["ip"])
+                ble_live = self.link.is_ble_connected(did)
+                if wifi_live or tcp_live:
+                    status = "已连接 Wi-Fi"
+                elif ble_live:
+                    status = "已连接蓝牙"
+                elif (now - float(d.get("ble_seen", 0.0))) < 25.0:
+                    status = "蓝牙可发现"
+                else:
+                    status = "离线"
+                out.append({
+                    "id": did,
+                    "name": d.get("name") or did,
+                    "alias": d.get("alias") or "",
+                    "ip": d.get("ip") or "",
+                    "ble_addr": d.get("ble_addr") or "",
+                    "wifi_ssid": d.get("wifi_ssid") or "",
+                    "status": status,
+                    "wifi_live": wifi_live or tcp_live,
+                    "ble_live": ble_live,
+                    "is_primary": (did == self.primary_id),
+                    "wifi_diag": d.get("wifi_diag") or "",
+                })
+        out.sort(key=lambda x: (0 if x["is_primary"] else 1, 0 if x["wifi_live"] else (1 if x["ble_live"] else 2), x["name"]))
+        return out
+
+    def _refresh_wifi_routes(self):
+        mode = self.cfg.get("conn_mode", "single")
+        now = time.time()
+        peers = {}
+        ai_targets = {}
+        prim_ip = ""
+        with self._dev_lock:
+            for did, d in self.devices.items():
+                ip = d.get("ip") or ""
+                if not ip or ip == "0.0.0.0":
+                    continue
+                if mode == "multi" or did == self.primary_id:
+                    peers[did] = ip
+                    wifi_fresh = (now - float(d.get("last_seen") or 0.0)) <= 12.0
+                    if wifi_fresh or find_same_subnet_local_ip(ip):
+                        ai_targets[ip] = d.get("name") or did
+                        if did == self.primary_id:
+                            prim_ip = ip
+        self.link.set_wifi_peers(peers)
+        self.ai.set_targets(ai_targets, primary_ip=prim_ip)
+
+    def connect_device(self, dev_id: str) -> Dict[str, Any]:
+        with self._dev_lock:
+            d = self.devices.get(dev_id)
+            if not d:
+                return {"ok": False, "error": "未找到该设备"}
+            self.primary_id = dev_id
+            ip = d.get("ip") or ""
+            ble_addr = d.get("ble_addr") or ""
+            name = d.get("name") or dev_id
+        self._persist_cfg()
+        self._refresh_wifi_routes()
+        if not ip and ble_addr:
+            self.link.connect_ble(dev_id, ble_addr, name)
+        self._emit("devices", self.list_devices_snapshot())
+        return {"ok": True}
+
+    def toggle_ble(self, dev_id: str) -> Dict[str, Any]:
+        with self._dev_lock:
+            d = self.devices.get(dev_id)
+            if not d:
+                return {"ok": False, "error": "未找到设备"}
+            addr = d.get("ble_addr") or ""
+            name = d.get("name") or dev_id
+        if self.link.is_ble_connected(dev_id):
+            self.link.disconnect_ble(dev_id)
+        else:
+            if not addr:
+                return {"ok": False, "error": "该设备暂无蓝牙地址，请先点击扫描蓝牙"}
+            self.link.connect_ble(dev_id, addr, name)
+        return {"ok": True}
+
+    def disconnect_device(self, dev_id: str) -> Dict[str, Any]:
+        if self.link.is_ble_connected(dev_id):
+            self.link.disconnect_ble(dev_id)
+        with self._dev_lock:
+            if self.primary_id == dev_id:
+                self.primary_id = ""
+        self._refresh_wifi_routes()
+        self._emit("devices", self.list_devices_snapshot())
+        return {"ok": True}
+
+    def add_manual_device(self, ip: str, name: str = "") -> Dict[str, Any]:
+        ip = ip.strip()
+        if not ip:
+            return {"ok": False, "error": "请输入设备 IP"}
+        did = deskbot_key(name or f"DeskBot-{ip.split('.')[-1]}", ip)
+        with self._dev_lock:
+            self.devices[did] = {
+                "id": did,
+                "name": name.strip() or f"DeskBot ({ip})",
+                "alias": "",
+                "ip": ip,
+                "ble_addr": "",
+                "wifi_ssid": "",
+                "last_seen": 0.0,
+                "ble_seen": 0.0,
+                "online_wifi": False,
+                "ble_connected": False,
+                "wifi_diag": "",
+            }
+            self.primary_id = did
+        self._persist_cfg()
+        self.link.set_probe_ips([ip])
+        self._refresh_wifi_routes()
+        self._emit("devices", self.list_devices_snapshot())
+        return {"ok": True, "id": did}
+
+    def rename_device(self, dev_id: str, alias: str) -> Dict[str, Any]:
+        with self._dev_lock:
+            if dev_id in self.devices:
+                self.devices[dev_id]["alias"] = alias.strip()
+        self._persist_cfg()
+        self._emit("devices", self.list_devices_snapshot())
+        return {"ok": True}
+
+    def delete_device(self, dev_id: str) -> Dict[str, Any]:
+        self.disconnect_device(dev_id)
+        with self._dev_lock:
+            self.devices.pop(dev_id, None)
+        self._persist_cfg()
+        self._emit("devices", self.list_devices_snapshot())
+        return {"ok": True}
+
+    def push_wifi(self, dev_id: str, ssid: str, password: str) -> Dict[str, Any]:
+        ssid = ssid.strip()
+        if not ssid:
+            return {"ok": False, "error": "请先填写 2.4GHz Wi-Fi 名称"}
+        with self._cfg_lock:
+            self.cfg["wifi_ssid"] = ssid
+        self._persist_cfg()
+
+        target_id = dev_id or self.primary_id
+        with self._dev_lock:
+            d = self.devices.get(target_id) if target_id else (next(iter(self.devices.values()), None))
+            if not d:
+                return {"ok": False, "error": "当前未发现任何机器人设备，请先扫描蓝牙"}
+            did = d["id"]
+            addr = d.get("ble_addr") or ""
+            name = d.get("name") or did
+
+        def _bg():
+            if not self.link.is_ble_connected(did) and addr:
+                self.log(f"[配网] 先连接 {name} 蓝牙保底通道再下发 Wi-Fi…")
+                self.link.connect_ble(did, addr, name)
+                dl = time.time() + 8.0
+                while time.time() < dl and not self.link.is_ble_connected(did):
+                    time.sleep(0.25)
+            ch = self.link.send_json_to(did, {"cmd": "set_wifi", "ssid": ssid, "pass": password}, prefer_ble=True)
+            if ch:
+                self.log(f"[配网] 已通过 {ch} 向 {name} 下发 Wi-Fi「{ssid}」")
+            elif addr:
+                self.link.provision_over_ble(ssid, password, target_address=addr, target_name=name)
+            else:
+                self.log(f"[配网] 未能连接到 {name}，请确认设备已开机且蓝牙在附近")
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return {"ok": True}
+
+    def set_device_mode(self, dev_id: str, usb_mode: int) -> Dict[str, Any]:
+        tid = dev_id or self.primary_id
+        ch = self.link.send_json_to(tid, {"cmd": "set_mode", "usb": int(usb_mode)})
+        if not ch:
+            ch = "ALL" if self.link.send_json_all({"cmd": "set_mode", "usb": int(usb_mode)}) > 0 else ""
+        if ch:
+            self.log(f"[指令] 已切换设备 → {'纯USB有线(关屏)' if usb_mode else '亮屏Wi-Fi+BLE'}（设备将自动重启）")
+            return {"ok": True}
+        return {"ok": False, "error": "尚未连接到设备，也可长按板子 BOOT 键 3 秒切换"}
+
+    def calibrate_empty_seat(self, dev_id: str = "") -> Dict[str, Any]:
+        tid = dev_id or self.primary_id
+        ch = self.link.send_json_to(tid, {"cmd": "calibrate_bg"})
+        if not ch:
+            ch = "ALL" if self.link.send_json_all({"cmd": "calibrate_bg"}) > 0 else ""
+        if ch:
+            self.log("[空座背景] 已通知设备在 5 秒后采集空座位背景，请暂时离开座位…")
+            return {"ok": True}
+        return {"ok": False, "error": "尚未连接到设备"}
+
+    def sync_thresholds_to_devices(self):
+        cfg = self._snapshot_cfg()
+        payload = {
+            "cmd": "set_cfg",
+            "dim_sec": int(cfg.get("dim_sec", 30)),
+            "off_sec": int(cfg.get("off_sec", 120)),
+        }
+        self.link.send_json_all(payload)
+
+    def refresh_monitors(self) -> List[Dict[str, Any]]:
+        try:
+            self._monitors_info = self.disp.get_all_brightness()
+            self._emit("monitors", self._monitors_info)
+        except Exception:
+            pass
+        return list(self._monitors_info)
+
+    def display_action(self, action: str) -> Dict[str, Any]:
+        cfg = self._snapshot_cfg()
+        if action == "refresh":
+            return {"ok": True, "monitors": self.refresh_monitors()}
+        if action == "dim":
+            self.disp.dim_monitors(int(cfg.get("min_bright", 0)))
+            self.refresh_monitors()
+            return {"ok": True}
+        if action == "off":
+            threading.Thread(target=self.disp.turn_off_monitors, daemon=True).start()
+            return {"ok": True}
+        if action == "wake":
+            self.disp.wake_and_restore("手动恢复原亮度")
+            self.refresh_monitors()
+            return {"ok": True}
+        return {"ok": False, "error": f"未知操作 {action}"}
+
+    # ---------------- 设备回调处理 ----------------
+    def _on_robot_seen(self, msg: dict, source_ip: str):
+        info = robot_from_packet(msg, source_ip)
+        if not info:
+            return
+        dev_id = deskbot_key(info["name"], info["id"])
+        ip = info["ip"]
+        now = time.time()
+        ip_changed = False
+        was_online = False
+        with self._dev_lock:
+            d = self.devices.setdefault(dev_id, {
+                "id": dev_id, "name": info["name"] or dev_id, "alias": "", "ip": "", "ble_addr": "",
+                "wifi_ssid": "", "last_seen": 0.0, "ble_seen": 0.0, "online_wifi": False,
+                "ble_connected": False, "wifi_diag": "",
+            })
+            was_online = (now - float(d.get("last_seen") or 0.0)) <= 12.0
+            if info["name"]:
+                d["name"] = info["name"]
+            if info["ssid"]:
+                d["wifi_ssid"] = info["ssid"]
+            if ip and ip != "0.0.0.0":
+                ip_changed = (d.get("ip") != ip)
+                d["ip"] = ip
+                if source_ip:
+                    d["last_seen"] = now
+                    d["online_wifi"] = True
+            if not self.primary_id:
+                self.primary_id = dev_id
+            dev_name = d["name"]
+            ssid_s = d.get("wifi_ssid") or ""
+
+        if source_ip and (not was_online or ip_changed):
+            self.log(f"[Wi-Fi发现] {dev_name}  {ip}" + (f" ({ssid_s})" if ssid_s else ""))
+            self._persist_cfg()
+            self._refresh_wifi_routes()
+            self._emit("devices", self.list_devices_snapshot())
+
+    def _on_device_message(self, dev_id: str, msg: dict, source: str):
+        if not isinstance(msg, dict):
+            return
+        evt = str(msg.get("event") or "")
+        if not evt or evt == "announce":
+            return
+        now = time.time()
+        ip = str(msg.get("ip") or "").strip()
+        ssid = str(msg.get("ssid") or "").strip()
+        with self._dev_lock:
+            d = self.devices.setdefault(dev_id, {
+                "id": dev_id, "name": str(msg.get("name") or dev_id), "alias": "", "ip": "", "ble_addr": "",
+                "wifi_ssid": "", "last_seen": 0.0, "ble_seen": 0.0, "online_wifi": False,
+                "ble_connected": False, "wifi_diag": "",
+            })
+            if msg.get("name"):
+                d["name"] = str(msg.get("name"))
+            if ip and ip != "0.0.0.0":
+                d["ip"] = ip
+                if source != "BLE":
+                    d["last_seen"] = now
+                    d["online_wifi"] = True
+            if ssid:
+                d["wifi_ssid"] = ssid
+            if msg.get("wd"):
+                wd = str(msg.get("wd"))
+                if d.get("wifi_diag") != wd:
+                    d["wifi_diag"] = wd
+                    self.log(f"[设备Wi-Fi诊断][{d['name']}] {wd}")
+            if not self.primary_id:
+                self.primary_id = dev_id
+            dev_name = d["name"]
+            dev_ip = d.get("ip") or ip
+            dev_ssid = d.get("wifi_ssid") or ssid
+
+        # 麦克风电平周期日志
+        rms = int(msg.get("rms") or 0)
+        if msg.get("mic") is not None:
+            self._rms_peak = max(rms, getattr(self, "_rms_peak", 0))
+            if now - getattr(self, "_rms_log_t", 0.0) > 12.0:
+                self._rms_log_t = now
+                self.log(f"[语音][{dev_name}] 麦克风电平正常 峰值={self._rms_peak} 当前={rms}（说话一般 >400 触发 LISTENING）")
+                self._rms_peak = 0
+
+        # 注视度同步
+        if dev_ip and "look" in msg:
+            try:
+                self.ai.update_gaze_from_heartbeat(
+                    dev_ip,
+                    look=int(msg.get("look", 0)),
+                    faces=int(msg.get("faces", 0)),
+                    face_area=int(msg.get("face_area", 0)),
+                )
+            except Exception:
+                pass
+
+        # 更新顶部在座遥测条
+        faces = int(msg.get("faces", 0))
+        occ = int(msg.get("occ", 0))
+        look = int(msg.get("look", 0))
+        away = int(msg.get("away_s", msg.get("away", 0)))
+        self._presence_state = evt
+        state_cn = {"present": "在座", "wake": "在座", "dim": "离开调暗", "off": "离开息屏"}.get(evt, evt)
+        self._presence_text = (
+            f"[{dev_name}] {state_cn} · 人脸:{faces} · 占座:{occ}% · 注视:{look}% · "
+            f"离开:{away}s" + (f" · IP:{dev_ip}" if dev_ip else "") + (f" ({dev_ssid})" if dev_ssid else "")
+        )
+        self._emit("presence", {"text": self._presence_text, "state": evt, "faces": faces, "occ": occ, "look": look, "away": away})
+
+        # 自动控屏触发
+        if not self.paused:
+            cfg = self._snapshot_cfg()
+            if evt == "dim":
+                if not (cfg.get("guard_input", True) and get_pc_idle_seconds() < 20.0):
+                    self.disp.dim_monitors(int(cfg.get("min_bright", 0)))
+                    self.on_tray_state((255, 180, 60), f"{APP_NAME} - 已调暗")
+                    self.refresh_monitors()
+            elif evt == "off":
+                if not (cfg.get("guard_input", True) and get_pc_idle_seconds() < 20.0):
+                    threading.Thread(target=self.disp.turn_off_monitors, daemon=True).start()
+                    self.on_tray_state((120, 130, 140), f"{APP_NAME} - 已息屏")
+            elif evt in ("present", "wake"):
+                if self.disp.is_dimmed or self.disp.is_screen_off:
+                    self.disp.wake_and_restore("设备感知回到座位")
+                    self.on_tray_state((42, 111, 81), f"{APP_NAME} - 在座")
+                    threading.Timer(0.8, self.refresh_monitors).start()
+
+    def _on_link_status(self):
+        self._emit("devices", self.list_devices_snapshot())
+
+    def _on_ble_device_found(self, name: str, addr: str):
+        did = deskbot_key(name, addr)
+        now = time.time()
+        need_auto_ble = False
+        with self._dev_lock:
+            d = self.devices.setdefault(did, {
+                "id": did, "name": name, "alias": "", "ip": "", "ble_addr": addr,
+                "wifi_ssid": "", "last_seen": 0.0, "ble_seen": now, "online_wifi": False,
+                "ble_connected": False, "wifi_diag": "",
+            })
+            d["ble_addr"] = addr
+            d["ble_seen"] = now
+            wifi_ok = (now - float(d.get("last_seen", 0.0))) < 12.0 or (bool(d.get("ip")) and self.ai.is_tcp_alive(d["ip"]))
+            if not wifi_ok and not self.link.is_ble_connected(did) and (did == self.primary_id or not self.primary_id):
+                if now - self._auto_ble_try_t.get(did, 0.0) > 15.0:
+                    self._auto_ble_try_t[did] = now
+                    need_auto_ble = True
+        if need_auto_ble:
+            self.log(f"[自动蓝牙] {name} 当前未同网在线，自动连接蓝牙保底通道…")
+            self.link.connect_ble(did, addr, name)
+        self._emit("devices", self.list_devices_snapshot())
+
+    def _on_ble_state_change(self, dev_id: str, connected: bool):
+        with self._dev_lock:
+            if dev_id in self.devices:
+                self.devices[dev_id]["ble_connected"] = connected
+        self._emit("devices", self.list_devices_snapshot())
+
+    # ---------------- AI 语音 / 声纹 / 抓拍 / 实时眼 ----------------
+    def _on_ai_status(self, text: str, color: str):
+        self._ai_status_text = text
+        self._ai_status_color = color
+        self._emit("ai_status", {"text": text, "color": color, "connected": bool(self.ai.connected)})
+
+    def _on_ai_chat(self, role: str, text: str):
+        item = {"role": role, "ts": time.strftime("%H:%M:%S"), "text": text}
+        with self._logs_lock:
+            self._chats.append(item)
+            if len(self._chats) > 200:
+                self._chats = self._chats[-200:]
+        self._emit("chat", item)
+
+    def _on_ai_snapshot(self, jpg_bytes: bytes):
+        if jpg_bytes:
+            self._last_snapshot_b64 = base64.b64encode(jpg_bytes).decode("ascii")
+            self._last_snapshot_ts = time.strftime("%H:%M:%S")
+            self._emit("snapshot", {"b64": self._last_snapshot_b64, "ts": self._last_snapshot_ts, "kb": round(len(jpg_bytes) / 1024.0, 1)})
+
+    def _on_ai_attention(self, info: dict):
+        self._last_attention = dict(info or {})
+        self._emit("attention", self._last_attention)
+
+    def _on_ai_voice_ready(self, ip: str, ready: bool):
+        self._emit("devices", self.list_devices_snapshot())
+        if ready:
+            with self._dev_lock:
+                for did, d in self.devices.items():
+                    if d.get("ip") == ip and self.link.is_ble_connected(did):
+                        self.log(f"[连接] {d['name']} 已确认同 Wi-Fi 与语音通道稳定，自动断开蓝牙保底")
+                        self.link.disconnect_ble(did)
+
+    def start_voiceprint_enroll(self, target_samples: int = 3, append: bool = False) -> Dict[str, Any]:
+        def _on_evt(info: dict):
+            self._vp_state = {"active": True, **info}
+            self._emit("vp_event", self._vp_state)
+
+        self.ai.voiceprint.begin_enrollment(
+            target_samples=target_samples,
+            append=append,
+            on_update=_on_evt,
+        )
+        self.ai.prewarm_enroll_tts()
+        self._vp_state = {
+            "active": True,
+            "stage": "ready",
+            "collected": 0,
+            "target": target_samples,
+            "append": append,
+            "message": "请用平时自然的语气对着机器人说出第 1 句话…",
+        }
+        self._emit("vp_event", self._vp_state)
+        return {"ok": True}
+
+    def cancel_voiceprint_enroll(self) -> Dict[str, Any]:
+        self.ai.voiceprint.cancel_enrollment()
+        self._vp_state = {"active": False}
+        self._emit("vp_event", self._vp_state)
+        return {"ok": True}
+
+    def clear_voiceprint(self) -> Dict[str, Any]:
+        self.ai.voiceprint.clear_profile()
+        self._emit("state_dirty", {"reason": "vp_clear"})
+        return {"ok": True}
+
+    def test_tts(self) -> Dict[str, Any]:
+        self.ai.test_tts_async("你好呀，我是你的桌面伙伴哦莫，声音听起来还自然吗？")
+        return {"ok": True}
+
+    def trigger_snapshot(self) -> Dict[str, Any]:
+        def _bg():
+            jpg = self.ai.request_hd_snapshot(timeout=8.0)
+            if jpg:
+                self._on_ai_snapshot(jpg)
+            else:
+                self.log("[视觉] 抓拍超时，请确认设备已连入同 Wi-Fi")
+        threading.Thread(target=_bg, daemon=True).start()
+        return {"ok": True}
+
+    def ask_manual_text(self, text: str, with_photo: bool = False) -> Dict[str, Any]:
+        t = (text or "").strip()
+        if not t:
+            return {"ok": False, "error": "请输入内容"}
+        threading.Thread(target=self.ai.ask_manual, args=(t, with_photo), daemon=True).start()
+        return {"ok": True}
+
+    # ---------------- 摄像头实时画面 ----------------
+    def set_camera_stream(self, enabled: bool) -> Dict[str, Any]:
+        if enabled and not self._cam_running:
+            self._cam_running = True
+            threading.Thread(target=self._camera_loop, daemon=True, name="lumo_cam_stream").start()
+        elif not enabled:
+            self._cam_running = False
+        self._emit("cam_state", {"running": self._cam_running})
+        return {"ok": True, "running": self._cam_running}
+
+    def _camera_loop(self):
+        cnt = 0
+        t0 = time.time()
+        while self._running and self._cam_running:
+            jpg = self.ai.request_live_frame(timeout=2.5)
+            if jpg and len(jpg) > 200:
+                with self._cam_lock:
+                    self._cam_frame_jpg = jpg
+                cnt += 1
+                dt = time.time() - t0
+                if dt >= 1.0:
+                    self._cam_fps = cnt / dt
+                    cnt = 0
+                    t0 = time.time()
+                self._emit("cam_frame", {"fps": round(self._cam_fps, 1), "kb": round(len(jpg) / 1024.0, 1)})
+            else:
+                time.sleep(0.25)
+
+    def get_latest_camera_jpeg(self) -> bytes:
+        with self._cam_lock:
+            return self._cam_frame_jpg
+
+    # ---------------- 记忆星图与定时提醒 ----------------
+    def get_memory_graph(self, query: str = "") -> Dict[str, Any]:
+        nodes = self.memory_store.recall(query, top_k=60, min_score=0.05) if query.strip() else self.memory_store.list_memories(limit=60)
+        edges = self.memory_store.list_edges(limit=160)
+        reminders = self.memory_store.list_reminders(limit=40)
+        return {
+            "nodes": [
+                {
+                    "id": n.id,
+                    "content": n.content,
+                    "category": n.category,
+                    "tags": list(n.tags),
+                    "importance": n.importance,
+                    "recall_count": n.recall_count,
+                    "created_at": n.created_at,
+                }
+                for n in nodes
+            ],
+            "edges": [{"src": e.src_id, "dst": e.dst_id, "weight": e.weight} for e in edges],
+            "reminders": [
+                {
+                    "id": r.id,
+                    "content": r.content,
+                    "due_str": r.due_str(),
+                    "repeat_rule": r.repeat_rule,
+                    "status": r.status,
+                }
+                for r in reminders
+            ],
+        }
+
+    def add_memory(self, content: str, category: str = "note") -> Dict[str, Any]:
+        c = (content or "").strip()
+        if not c:
+            return {"ok": False, "error": "内容不能为空"}
+        node = self.memory_store.add_memory(c, category=category)
+        self._emit("memory_changed", {})
+        return {"ok": True, "id": node.id}
+
+    def delete_memory(self, mem_id: int) -> Dict[str, Any]:
+        ok = self.memory_store.delete_memory(int(mem_id))
+        self._emit("memory_changed", {})
+        return {"ok": ok}
+
+    def add_reminder_nl(self, text: str) -> Dict[str, Any]:
+        parsed = parse_chinese_reminder(text or "")
+        if not parsed:
+            return {"ok": False, "error": "未识别到明确时间，例如“10分钟后提醒我喝水”或“每天23:00提醒我睡觉”"}
+        rem = self.memory_store.add_reminder(parsed.content, parsed.due_at, repeat_rule=parsed.repeat_rule)
+        self._emit("memory_changed", {})
+        return {"ok": True, "id": rem.id, "due": parsed.due_at, "content": parsed.content}
+
+    def add_test_reminder(self) -> Dict[str, Any]:
+        rem = self.memory_store.add_reminder("该喝口水休息一下眼睛啦", time.time() + 10.0, repeat_rule="once")
+        self._emit("memory_changed", {})
+        return {"ok": True, "id": rem.id}
+
+    def delete_reminder(self, rem_id: int) -> Dict[str, Any]:
+        ok = self.memory_store.delete_reminder(int(rem_id))
+        self._emit("memory_changed", {})
+        return {"ok": ok}
+
+    def _on_reminder_due(self, item):
+        self.ai.announce_reminder(item.content)
+        self._emit("memory_changed", {})
+        self._emit("toast", {"title": "⏰ 哦莫定时提醒", "message": item.content, "level": "orange"})
+
+    # ---------------- 读屏、控电脑与 WebView 安全确认弹窗 ----------------
+    def _ask_confirm_via_webview(self, action: ControlAction, timeout_sec: float = 25.0) -> bool:
+        with self._confirm_lock:
+            cid = uuid.uuid4().hex[:8]
+            self._confirm_result = False
+            self._confirm_evt.clear()
+            self._pending_confirm = {
+                "id": cid,
+                "risk_level": action.risk_level,
+                "summary": action.summary,
+                "kind": action.kind,
+                "timeout": int(timeout_sec),
+            }
+            self._emit("confirm_request", self._pending_confirm)
+
+        signaled = self._confirm_evt.wait(timeout=timeout_sec)
+        with self._confirm_lock:
+            ok = bool(self._confirm_result) if signaled else False
+            self._pending_confirm = None
+            self._emit("confirm_cleared", {"id": cid})
+        return ok
+
+    def resolve_confirm(self, cid: str, approved: bool) -> Dict[str, Any]:
+        with self._confirm_lock:
+            if self._pending_confirm and self._pending_confirm.get("id") == cid:
+                self._confirm_result = bool(approved)
+                self._confirm_evt.set()
+                return {"ok": True}
+        return {"ok": False}
+
+    def list_desktop_windows(self) -> List[Dict[str, Any]]:
+        wins = self.screen_guard.list_visible_windows(limit=30)
+        return [
+            {
+                "hwnd": w.hwnd,
+                "process": w.process_name or "-",
+                "title": w.title[:56],
+                "foreground": w.is_foreground,
+                "allowed": w.allowed,
+                "allow_all": self.screen_guard.allow_all,
+                "deny_reason": w.deny_reason,
+            }
+            for w in wins
+        ]
+
+    def test_read_window(self, hint: str = "") -> Dict[str, Any]:
+        res = self.screen_guard.read_authorized_window(target_hint=hint, include_screenshot=False, force_allow_preview=True)
+        return {
+            "ok": res.ok,
+            "mode": res.mode,
+            "elapsed_ms": res.elapsed_ms,
+            "summary": res.text_summary,
+            "error": res.error,
+        }
+
+    def run_pc_command_test(self, cmd: str) -> Dict[str, Any]:
+        res = self.computer_ctrl.handle_natural_instruction(cmd, allow_override_enable=True)
+        if res is None:
+            return {"ok": False, "message": f"未判定为电脑操作指令：{cmd}", "track": "-", "risk": "L1", "elapsed_ms": 0}
+        return {
+            "ok": res.ok,
+            "denied": res.denied,
+            "message": res.message,
+            "track": res.track,
+            "risk": res.risk_level,
+            "elapsed_ms": res.elapsed_ms,
+            "cache_count": self.computer_ctrl.cache_count(),
+        }
+
+    def scan_uia_now(self) -> Dict[str, Any]:
+        t0 = time.time()
+        fg = self.screen_guard.get_foreground_window()
+        nodes = self.computer_ctrl.inspect_uia_controls(hwnd=fg.hwnd if fg else None, max_items=25)
+        return {
+            "ok": True,
+            "elapsed_ms": int((time.time() - t0) * 1000),
+            "title": fg.title if fg else "-",
+            "items": [{"idx": n.idx, "type": n.control_type, "name": n.name, "center": list(n.center)} for n in nodes],
+        }
+
+    def probe_gpu_accel(self) -> Dict[str, Any]:
+        return detect_gpu_accel_status(check_ollama=True)
+
+    def install_cuda_ocr_async(self) -> Dict[str, Any]:
+        if self._cuda_install_state.get("running"):
+            return {"ok": False, "error": "正在安装中，请稍候"}
+        if getattr(sys, "frozen", False):
+            return {"ok": False, "error": "独立打包版暂不支持程序内在线替换 CUDA 库，请直接使用已内置环境或源码模式安装"}
+        self._cuda_install_state = {"running": True, "status": "正在准备安装 CUDA 12 加速库…"}
+        self._emit("cuda_install", self._cuda_install_state)
+
+        def _bg():
+            import glob
+            py_exe = sys.executable
+            if py_exe.lower().endswith("pythonw.exe"):
+                cand = py_exe[:-11] + "python.exe"
+                if os.path.isfile(cand):
+                    py_exe = cand
+            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                sp = os.path.join(os.path.dirname(py_exe), "Lib", "site-packages")
+                has_cu13 = bool(glob.glob(os.path.join(sp, "nvidia", "*", "bin", "cublasLt64_13.dll")))
+                pkgs = ["onnxruntime-gpu"] if has_cu13 else ["onnxruntime-gpu==1.23.2", "nvidia-cuda-runtime-cu12", "nvidia-cufft-cu12", "nvidia-curand-cu12"]
+                self._cuda_install_state = {"running": True, "status": "[1/2] 卸载 CPU 版 onnxruntime…"}
+                self._emit("cuda_install", self._cuda_install_state)
+                subprocess.run([py_exe, "-m", "pip", "uninstall", "-y", "onnxruntime"], capture_output=True, text=True, timeout=120, creationflags=cf)
+                self._cuda_install_state = {"running": True, "status": f"[2/2] 正在下载安装 {' '.join(pkgs)}…"}
+                self._emit("cuda_install", self._cuda_install_state)
+                r = subprocess.run(
+                    [py_exe, "-m", "pip", "install", "-U", *pkgs, "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "--trusted-host", "pypi.tuna.tsinghua.edu.cn"],
+                    capture_output=True, text=True, timeout=420, creationflags=cf,
+                )
+                if r.returncode != 0:
+                    r = subprocess.run([py_exe, "-m", "pip", "install", "-U", *pkgs], capture_output=True, text=True, timeout=420, creationflags=cf)
+                if r.returncode == 0:
+                    self.update_settings({"computer_gpu_ocr": True})
+                    self._cuda_install_state = {"running": False, "status": "✅ 安装完成！请重启软件激活 CUDA OCR"}
+                else:
+                    self._cuda_install_state = {"running": False, "status": "❌ 安装失败：" + (r.stderr or r.stdout or "")[-120:]}
+            except Exception as e:
+                self._cuda_install_state = {"running": False, "status": f"❌ 安装异常：{e}"}
+            self._emit("cuda_install", self._cuda_install_state)
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return {"ok": True}
+
+    def _background_loop(self):
+        while self._running:
+            time.sleep(0.5)
+            try:
+                if self.cfg.get("guard_input", True) and (self.disp.is_dimmed or self.disp.is_screen_off):
+                    if get_pc_idle_seconds() < 1.5:
+                        threading.Thread(target=self.disp.wake_and_restore, args=("检测到键盘/鼠标操作",), daemon=True).start()
+                        self.on_tray_state((42, 111, 81), f"{APP_NAME} - 在座")
+            except Exception:
+                pass

@@ -8,6 +8,7 @@ miniaudio>=1.60
 faster-whisper>=1.0
 onnxruntime>=1.18
 pystray>=0.19
+pywebview>=5.0
 numpy>=1.26
 huggingface_hub>=0.23
 uiautomation>=2.0.18
