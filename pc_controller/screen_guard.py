@@ -53,7 +53,16 @@ DEFAULT_SCREEN_WHITELIST = [
     "dingtalk.exe",
     "winword.exe",
     "wps.exe",
+    "wpsoffice.exe",
+    "ksolaunch.exe",
+    "et.exe",
+    "wpp.exe",
+    "cloudmusic.exe",
     "explorer.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "applicationframehost.exe",
 ]
 
 # 硬编码永久禁止读屏的敏感进程与标题关键词（即使白名单也不放行）
@@ -149,7 +158,7 @@ def _get_window_title(hwnd: int) -> str:
     return buf.value.strip()
 
 
-def _check_policy(proc: str, title: str, whitelist_lower: set) -> Tuple[bool, str]:
+def _check_policy(proc: str, title: str, whitelist_lower: set, allow_all: bool = False) -> Tuple[bool, str]:
     p = (proc or "").strip().lower()
     tl = (title or "").strip().lower()
     if p in PERMANENT_DENY_PROCESSES:
@@ -157,6 +166,8 @@ def _check_policy(proc: str, title: str, whitelist_lower: set) -> Tuple[bool, st
     for kw in PERMANENT_DENY_TITLE_KEYWORDS:
         if kw in tl:
             return False, f"永久敏感标题拦截({kw})"
+    if allow_all:
+        return True, ""
     if not whitelist_lower:
         return False, "白名单为空"
     if p and p in whitelist_lower:
@@ -165,21 +176,25 @@ def _check_policy(proc: str, title: str, whitelist_lower: set) -> Tuple[bool, st
 
 
 class WhitelistScreenGuard:
-    """白名单授权读屏守卫。"""
+    """白名单授权读屏守卫（支持白名单保守模式 / 完全放行模式，永久敏感黑名单始终生效）。"""
 
     def __init__(
         self,
         whitelist: Optional[List[str]] = None,
         enabled: bool = False,
+        allow_all: bool = False,
         on_log: Optional[Callable[[str], None]] = None,
     ):
         self.enabled = bool(enabled)
+        self.allow_all = bool(allow_all)
         self.whitelist: List[str] = [w.strip().lower() for w in (whitelist or DEFAULT_SCREEN_WHITELIST) if w.strip()]
         self.log = on_log or (lambda _m: None)
         self.audit_log: List[Dict[str, str]] = []
 
-    def set_policy(self, enabled: bool, whitelist: List[str]):
+    def set_policy(self, enabled: bool, whitelist: List[str], allow_all: Optional[bool] = None):
         self.enabled = bool(enabled)
+        if allow_all is not None:
+            self.allow_all = bool(allow_all)
         self.whitelist = sorted({w.strip().lower() for w in whitelist if w.strip()})
 
     def _record_audit(self, proc: str, title: str, mode: str, status: str):
@@ -214,7 +229,7 @@ class WhitelistScreenGuard:
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             proc = _get_process_name(int(pid.value))
-            allowed, reason = _check_policy(proc, title, wl)
+            allowed, reason = _check_policy(proc, title, wl, allow_all=self.allow_all)
             found.append(WindowInfo(
                 hwnd=int(hwnd),
                 title=title,
@@ -240,7 +255,7 @@ class WhitelistScreenGuard:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         proc = _get_process_name(int(pid.value))
         rect = _get_window_rect(hwnd)
-        allowed, reason = _check_policy(proc, title, set(self.whitelist))
+        allowed, reason = _check_policy(proc, title, set(self.whitelist), allow_all=self.allow_all)
         return WindowInfo(
             hwnd=hwnd, title=title, process_name=proc, pid=int(pid.value),
             rect=rect, is_foreground=True, allowed=allowed, deny_reason=reason,
@@ -282,22 +297,31 @@ class WhitelistScreenGuard:
         return joined
 
     def _capture_window_jpeg(self, rect: Tuple[int, int, int, int], max_width: int = 1024, quality: int = 72) -> bytes:
-        if not HAS_PIL:
-            return b""
-        l, t, r, b = rect
-        if r - l < 20 or b - t < 20:
+        img = self.capture_window_pil(rect, max_width=max_width)
+        if img is None:
             return b""
         try:
-            img = ImageGrab.grab(bbox=(max(0, l), max(0, t), r, b), all_screens=True)
-            if img.width > max_width:
-                nh = max(1, int(img.height * (max_width / float(img.width))))
-                resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
-                img = img.resize((max_width, nh), resample)
             buf = io.BytesIO()
             img.convert("RGB").save(buf, format="JPEG", quality=quality)
             return buf.getvalue()
         except Exception:
             return b""
+
+    def capture_window_pil(self, rect: Tuple[int, int, int, int], max_width: int = 1280):
+        if not HAS_PIL:
+            return None
+        l, t, r, b = rect
+        if r - l < 20 or b - t < 20:
+            return None
+        try:
+            img = ImageGrab.grab(bbox=(l, t, r, b), all_screens=True)
+            if img.width > max_width:
+                nh = max(1, int(img.height * (max_width / float(img.width))))
+                resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+                img = img.resize((max_width, nh), resample)
+            return img.convert("RGB")
+        except Exception:
+            return None
 
     def read_authorized_window(
         self,

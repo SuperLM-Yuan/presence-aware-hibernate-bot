@@ -8,6 +8,8 @@ Lumo (哦莫) v2.0 公共大脑 UI 标签页模块：
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -24,6 +26,7 @@ from screen_guard import DEFAULT_SCREEN_WHITELIST, WhitelistScreenGuard
 from computer_use import (
     ControlAction,
     DualTrackComputerController,
+    detect_gpu_accel_status,
     parse_natural_computer_command,
 )
 
@@ -320,21 +323,35 @@ class ScreenControlTab:
         guard: WhitelistScreenGuard,
         controller: DualTrackComputerController,
         screen_enabled_var: tk.BooleanVar,
+        allow_all_var: tk.BooleanVar,
         ctrl_enabled_var: tk.BooleanVar,
         l2_auto_var: tk.BooleanVar,
         on_policy_change: Callable[[], None],
         on_log: Callable[[str], None],
+        prewarm_var: Optional[tk.BooleanVar] = None,
+        gpu_ocr_var: Optional[tk.BooleanVar] = None,
+        local_vlm_var: Optional[tk.BooleanVar] = None,
+        local_vlm_model_var: Optional[tk.StringVar] = None,
+        max_steps_var: Optional[tk.IntVar] = None,
     ):
         self.parent = parent
         self.guard = guard
         self.controller = controller
         self.screen_enabled_var = screen_enabled_var
+        self.allow_all_var = allow_all_var
         self.ctrl_enabled_var = ctrl_enabled_var
         self.l2_auto_var = l2_auto_var
+        self.prewarm_var = prewarm_var or tk.BooleanVar(value=True)
+        self.gpu_ocr_var = gpu_ocr_var or tk.BooleanVar(value=False)
+        self.local_vlm_var = local_vlm_var or tk.BooleanVar(value=False)
+        self.local_vlm_model_var = local_vlm_model_var or tk.StringVar(value="")
+        self.max_steps_var = max_steps_var or tk.IntVar(value=12)
+        self._installing_cuda_ocr = False
         self.on_policy_change = on_policy_change
         self.log = on_log
         self._build()
         self.refresh_windows()
+        self._probe_accel_async()
 
     def _build(self):
         pad = {"padx": 8, "pady": 5}
@@ -346,9 +363,27 @@ class ScreenControlTab:
         r1 = ttk.Frame(top)
         r1.pack(fill="x")
         ttk.Checkbutton(
-            r1, text="启用白名单授权读屏（仅允许读取白名单软件，密码/支付/无痕窗口永久硬拦截）",
+            r1, text="启用语音读屏问答（让 Lumo 可以读取当前屏幕文字帮我总结/解答）",
             variable=self.screen_enabled_var, command=self._apply_policy,
         ).pack(side="left", padx=(0, 12))
+
+        r_mode = ttk.Frame(top)
+        r_mode.pack(fill="x", pady=(4, 0))
+        ttk.Label(r_mode, text="授权范围模式：", font=("微软雅黑", 9, "bold")).pack(side="left")
+        ttk.Radiobutton(
+            r_mode,
+            text="🔒 仅白名单软件（隐私保守）",
+            variable=self.allow_all_var,
+            value=False,
+            command=self._apply_policy,
+        ).pack(side="left", padx=(4, 14))
+        ttk.Radiobutton(
+            r_mode,
+            text="🔓 完全放行模式（类似 Skydive，可自由跨任意软件与系统搜索栏；仍永久硬拦截密码/支付/无痕窗口）",
+            variable=self.allow_all_var,
+            value=True,
+            command=self._apply_policy,
+        ).pack(side="left")
 
         r2 = ttk.Frame(top)
         r2.pack(fill="x", pady=(4, 0))
@@ -357,9 +392,59 @@ class ScreenControlTab:
             variable=self.ctrl_enabled_var, command=self._apply_policy,
         ).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
-            r2, text="放行 L2 中风险操作（点击普通按钮/输入文字）；L3 发送/删除/支付永远强制弹窗确认",
+            r2, text="放行 L2 中风险操作（点击按钮/输入文字/关闭普通软件）；L3 发送/删除/支付/关机永远强制确认",
             variable=self.l2_auto_var, command=self._apply_policy,
         ).pack(side="left")
+
+        # ⚡ 极速加速与分层算力条（轻薄本无独显与高端独显主机全兼容）
+        acc = ttk.LabelFrame(self.parent, text="⚡ 极速加速与分层算力（无独显走 CPU+预热；有独显可开 CUDA OCR / 本地 Ollama 视觉）", padding=6)
+        acc.pack(fill="x", padx=8, pady=(0, 5))
+
+        a1 = ttk.Frame(acc)
+        a1.pack(fill="x")
+        ttk.Checkbutton(
+            a1,
+            text="说话瞬间预截屏+预热 OCR（推荐）",
+            variable=self.prewarm_var,
+            command=self._apply_policy,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            a1,
+            text="启用 GPU 加速 OCR（自动 CUDA/DirectML，无卡回退 CPU）",
+            variable=self.gpu_ocr_var,
+            command=self._apply_policy,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Label(a1, text="长程最大步数:").pack(side="left")
+        sp_steps = ttk.Spinbox(
+            a1, from_=4, to=25, width=4, textvariable=self.max_steps_var, command=self._apply_policy
+        )
+        sp_steps.pack(side="left", padx=(3, 0))
+        sp_steps.bind("<Return>", lambda _e: self._apply_policy())
+        sp_steps.bind("<FocusOut>", lambda _e: self._apply_policy())
+
+        a2 = ttk.Frame(acc)
+        a2.pack(fill="x", pady=(4, 0))
+        ttk.Checkbutton(
+            a2,
+            text="视觉控屏优先走本地模型(Ollama):",
+            variable=self.local_vlm_var,
+            command=self._apply_policy,
+        ).pack(side="left")
+        self.cmb_local_vlm = ttk.Combobox(
+            a2,
+            textvariable=self.local_vlm_model_var,
+            width=18,
+            values=["qwen2.5vl:7b", "qwen2.5vl:3b", "minicpm-v"],
+        )
+        self.cmb_local_vlm.pack(side="left", padx=(4, 6))
+        self.cmb_local_vlm.bind("<<ComboboxSelected>>", lambda _e: self._apply_policy())
+        ttk.Button(a2, text="🔍 检测", width=7, command=self._probe_accel_async).pack(side="left", padx=(0, 5))
+        self.btn_install_cuda = ttk.Button(
+            a2, text="⬇ 装 CUDA OCR", command=self._install_onnxruntime_gpu_async
+        )
+        self.btn_install_cuda.pack(side="left", padx=(0, 6))
+        self.lbl_accel_status = ttk.Label(a2, text="正在检测本机算力…", font=("微软雅黑", 8), foreground="#0369a1")
+        self.lbl_accel_status.pack(side="left", fill="x", expand=True)
 
         # 主体左右分栏
         body = ttk.PanedWindow(self.parent, orient="horizontal")
@@ -408,7 +493,7 @@ class ScreenControlTab:
 
         ttk.Label(
             frm_r,
-            text="快捷试试：打开记事本 · 打开计算器 · 调大音量 · 帮我搜索Orange Pi 5 Plus · 点击保存(L2) · 关闭当前窗口(L3强制弹窗)",
+            text="快捷试试：打开微信 · 把微信从副屏移动到主屏 · 把微信放主屏右半边 · 微信最大化 · 调大音量 · 打开B站搜香橙派",
             font=("微软雅黑", 8),
             foreground="#64748b",
             wraplength=420,
@@ -426,10 +511,151 @@ class ScreenControlTab:
 
     def _apply_policy(self):
         wl = [x.strip().lower() for x in self.wl_var.get().split(",") if x.strip()]
-        self.guard.set_policy(self.screen_enabled_var.get(), wl)
+        allow_all = bool(self.allow_all_var.get())
+        self.guard.set_policy(self.screen_enabled_var.get(), wl, allow_all=allow_all)
         self.controller.set_policy(self.ctrl_enabled_var.get(), self.l2_auto_var.get())
+        try:
+            ms = max(4, min(25, int(self.max_steps_var.get())))
+        except Exception:
+            ms = 12
+            self.max_steps_var.set(12)
+        self.controller.set_accel_policy(
+            speculative_prewarm=bool(self.prewarm_var.get()),
+            gpu_ocr_enabled=bool(self.gpu_ocr_var.get()),
+            local_vlm_enabled=bool(self.local_vlm_var.get()),
+            local_vlm_model=self.local_vlm_model_var.get().strip(),
+            visual_max_steps=ms,
+        )
         self.on_policy_change()
         self.refresh_windows()
+        if allow_all:
+            self._append_read_out("🔓 已切换为【完全放行模式】：可跨任意软件与系统搜索栏操作（密码管理器/网银支付/无痕窗口仍永久硬拦截）。")
+        else:
+            self._append_read_out(f"🔒 已切换为【仅白名单模式】（当前共 {len(self.guard.whitelist)} 个授权进程）。")
+
+    def _probe_accel_async(self):
+        def _bg():
+            info = detect_gpu_accel_status(check_ollama=True)
+            def _ui():
+                vmodels = info.get("ollama_vision_models") or info.get("ollama_models") or []
+                self.cmb_local_vlm["values"] = vmodels if vmodels else ["qwen2.5vl:7b", "qwen2.5vl:3b", "minicpm-v"]
+                if vmodels and not self.local_vlm_model_var.get().strip():
+                    self.local_vlm_model_var.set(vmodels[0])
+                ol_txt = (
+                    f"Ollama 视觉模型: {', '.join(info['ollama_vision_models'][:2])}"
+                    if info.get("ollama_vision_models")
+                    else ("Ollama 在线(未装视觉模型，可 ollama pull qwen2.5vl:7b)" if info.get("ollama_online") else "Ollama 未启动(走云端)")
+                )
+                self.lbl_accel_status.config(text=f"OCR: {info.get('ocr_hint', '-')}  |  {ol_txt}")
+                # 智能控制一键安装 CUDA 按钮状态
+                if info.get("has_ort_cuda"):
+                    self.btn_install_cuda.config(text="✅ CUDA 已就绪", state="disabled")
+                elif info.get("has_nvidia_hw"):
+                    self.btn_install_cuda.config(text="⬇ 一键装 CUDA 加速", state="normal")
+                else:
+                    self.btn_install_cuda.config(text="仅 N 卡可用 CUDA", state="disabled")
+            try:
+                self.parent.after(0, _ui)
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _install_onnxruntime_gpu_async(self):
+        """一键在当前 Python 环境中将 CPU 版 onnxruntime 替换为 onnxruntime-gpu，开启 ~4x CUDA OCR 加速。"""
+        if self._installing_cuda_ocr:
+            return
+        if getattr(sys, "frozen", False):
+            messagebox.showinfo(
+                "便携版提示",
+                "当前为打包后的便携版 exe，无法在程序内在线替换运行库。\n"
+                "源码运行环境下可一键安装 onnxruntime-gpu 开启 CUDA 加速。",
+            )
+            return
+        if not messagebox.askyesno(
+            "一键安装 NVIDIA CUDA OCR 加速",
+            "将为你把 CPU 版 onnxruntime 替换为 onnxruntime-gpu（约 180MB，安装后 OCR 速度可提升 ~4 倍）。\n\n"
+            "安装过程在后台运行，不会卡顿界面；安装完成后重启本软件即可生效。\n\n"
+            "是否立即开始下载安装？",
+        ):
+            return
+
+        self._installing_cuda_ocr = True
+        self.btn_install_cuda.config(text="⏳ 正在下载安装…", state="disabled")
+        self.lbl_accel_status.config(text="正在卸载 CPU 版 onnxruntime 并安装 onnxruntime-gpu，请稍候…")
+        self._append_ctrl_out("⬇ 开始一键安装 onnxruntime-gpu（NVIDIA CUDA 加速）…")
+
+        def _bg():
+            py_exe = sys.executable
+            # pythonw.exe 没有控制台，优先找同目录 python.exe 以便完整捕获 pip 输出
+            if py_exe.lower().endswith("pythonw.exe"):
+                cand = py_exe[:-11] + "python.exe"
+                import os
+                if os.path.isfile(cand):
+                    py_exe = cand
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                # Step 1: 自动检测本机 CUDA DLL 版本（CUDA 12 配 onnxruntime-gpu==1.23.2 + 必备 cu12 运行库）
+                import glob, os
+                sp = os.path.join(os.path.dirname(py_exe), "Lib", "site-packages")
+                has_cu13 = bool(glob.glob(os.path.join(sp, "nvidia", "*", "bin", "cublasLt64_13.dll")))
+                pkg_list = (
+                    ["onnxruntime-gpu"]
+                    if has_cu13
+                    else ["onnxruntime-gpu==1.23.2", "nvidia-cuda-runtime-cu12", "nvidia-cufft-cu12", "nvidia-curand-cu12"]
+                )
+
+                self.parent.after(0, lambda: self._append_ctrl_out("  [1/2] 卸载 CPU 版 onnxruntime…"))
+                subprocess.run(
+                    [py_exe, "-m", "pip", "uninstall", "-y", "onnxruntime"],
+                    capture_output=True, text=True, timeout=120, creationflags=creationflags,
+                )
+                # Step 2: 安装匹配本机 CUDA 版本的 onnxruntime-gpu（先用清华源，失败自动回退 PyPI 官方源）
+                self.parent.after(0, lambda p=" ".join(pkg_list): self._append_ctrl_out(f"  [2/2] 正在下载安装 {p}（请等待 1~2 分钟）…"))
+                r = subprocess.run(
+                    [
+                        py_exe, "-m", "pip", "install", "-U", *pkg_list,
+                        "-i", "https://pypi.tuna.tsinghua.edu.cn/simple",
+                        "--trusted-host", "pypi.tuna.tsinghua.edu.cn",
+                    ],
+                    capture_output=True, text=True, timeout=420, creationflags=creationflags,
+                )
+                if r.returncode != 0:
+                    self.parent.after(0, lambda: self._append_ctrl_out("  镜像源失败，自动回退官方 PyPI 源重试…"))
+                    r = subprocess.run(
+                        [py_exe, "-m", "pip", "install", "-U", *pkg_list],
+                        capture_output=True, text=True, timeout=420, creationflags=creationflags,
+                    )
+                if r.returncode == 0:
+                    def _ok_ui():
+                        self._installing_cuda_ocr = False
+                        self.gpu_ocr_var.set(True)
+                        self._apply_policy()
+                        self.btn_install_cuda.config(text="✅ 已安装(重启生效)", state="disabled")
+                        self.lbl_accel_status.config(text="✅ onnxruntime-gpu 安装成功！请重启软件生效（已自动勾选 GPU OCR）")
+                        self._append_ctrl_out("✅ onnxruntime-gpu 安装成功！请关闭并重启 Lumo 控制软件以激活 CUDA 加速。")
+                        messagebox.showinfo(
+                            "安装成功",
+                            "✅ NVIDIA CUDA 加速库 (onnxruntime-gpu) 已安装完成，并已为你自动勾选「启用 GPU 加速 OCR」！\n\n"
+                            "请右键右下角托盘彻底退出并重新启动软件即可生效。",
+                        )
+                    self.parent.after(0, _ok_ui)
+                else:
+                    err_tail = (r.stderr or r.stdout or "未知错误")[-240:].strip()
+                    def _fail_ui():
+                        self._installing_cuda_ocr = False
+                        self.btn_install_cuda.config(text="⬇ 重试安装 CUDA", state="normal")
+                        self.lbl_accel_status.config(text="❌ 安装失败，请查看右侧调试台日志")
+                        self._append_ctrl_out(f"❌ onnxruntime-gpu 安装失败:\n{err_tail}")
+                    self.parent.after(0, _fail_ui)
+            except Exception as e:
+                def _exc_ui():
+                    self._installing_cuda_ocr = False
+                    self.btn_install_cuda.config(text="⬇ 重试安装 CUDA", state="normal")
+                    self.lbl_accel_status.config(text=f"❌ 安装异常: {e}")
+                    self._append_ctrl_out(f"❌ 安装异常: {e}")
+                self.parent.after(0, _exc_ui)
+
+        threading.Thread(target=_bg, daemon=True, name="lumo_install_ort_gpu").start()
 
     def _save_whitelist(self):
         self._apply_policy()
@@ -440,7 +666,10 @@ class ScreenControlTab:
             self.tree_win.delete(iid)
         wins = self.guard.list_visible_windows(limit=30)
         for w in wins:
-            pol = "✅ 已授权" if w.allowed else f"🛡 {w.deny_reason[:18]}"
+            if w.allowed:
+                pol = "🔓 完全放行" if self.guard.allow_all else "✅ 白名单已授权"
+            else:
+                pol = f"🛡 {w.deny_reason[:18]}"
             fg_mark = "★ " if w.is_foreground else ""
             self.tree_win.insert("", "end", values=(w.process_name or "-", fg_mark + w.title[:40], pol))
 
@@ -480,9 +709,11 @@ class ScreenControlTab:
         self.txt_read_out.config(state="disabled")
 
     def _append_ctrl_out(self, line: str):
+        at_bottom = (self.txt_ctrl_out.yview()[1] >= 0.985)
         self.txt_ctrl_out.config(state="normal")
         self.txt_ctrl_out.insert("end", f"[{time.strftime('%H:%M:%S')}] {line}\n")
-        self.txt_ctrl_out.see("end")
+        if at_bottom:
+            self.txt_ctrl_out.see("end")
         self.txt_ctrl_out.config(state="disabled")
         self.lbl_cache.config(text=f"技能缓存：{self.controller.cache_count()} 条")
 
@@ -490,18 +721,17 @@ class ScreenControlTab:
         cmd = self.cmd_var.get().strip()
         if not cmd:
             return
-        act = parse_natural_computer_command(cmd)
-        if act is None:
-            self._append_ctrl_out(f"⚠ 未解析出控电脑动作：{cmd}")
-            return
-        self._append_ctrl_out(f"解析动作: [{act.risk_level}] {act.summary} (kind={act.kind})")
+        self._append_ctrl_out(f"▶ 开始执行自然语言指令：{cmd}")
 
         def _bg():
-            res = self.controller.execute_action(act, allow_override_enable=True)
+            res = self.controller.handle_natural_instruction(cmd, allow_override_enable=True)
+            if res is None:
+                self.parent.after(0, lambda: self._append_ctrl_out(f"⚠ 未判定为电脑操作指令：{cmd}"))
+                return
             tag = "✅" if res.ok else ("🛑" if res.denied else "❌")
             self.parent.after(
                 0,
-                lambda: self._append_ctrl_out(f"{tag} [{res.track or act.track} · {res.elapsed_ms}ms] {res.message}"),
+                lambda: self._append_ctrl_out(f"{tag} [{res.track} · {res.risk_level} · {res.elapsed_ms}ms] {res.message}"),
             )
 
         threading.Thread(target=_bg, daemon=True).start()

@@ -69,6 +69,7 @@ from ai_gateway import (
     get_provider_voices,
     list_ollama_models,
     list_real_ipv4_interfaces,
+    normalize_ai_preset_name,
     provider_id_to_label,
     provider_label_to_id,
 )
@@ -119,7 +120,7 @@ def set_autostart_enabled(enable: bool):
 
 
 def load_config():
-    default_preset = "本地 Ollama (免Key/推荐5070Ti)"
+    default_preset = "DeepSeek (多模态视觉 · 极速推荐)"
     p = AI_PRESETS[default_preset]
     defaults = {
         "dim_sec": 30,
@@ -138,6 +139,7 @@ def load_config():
         "ai_preset": default_preset,
         "ai_base_url": p["base_url"],
         "ai_api_key": p["api_key"],
+        "ai_provider_keys": {},
         "ai_model": p["model"],
         "wake_words": "哦莫,Lumo,小智,你好小智,机器人",
         "free_talk": False,
@@ -156,9 +158,15 @@ def load_config():
         "asr_model": "base",
         # v2.0 公共大脑配置（默认隐私保守：读屏与控电脑默认关闭，需用户显式授权开启）
         "screen_read_enabled": False,
+        "screen_allow_all": False,
         "screen_whitelist": list(DEFAULT_SCREEN_WHITELIST),
         "computer_use_enabled": False,
         "computer_l2_auto": False,
+        "computer_prewarm_ocr": True,
+        "computer_gpu_ocr": False,
+        "computer_local_vlm_enabled": False,
+        "computer_local_vlm_model": "",
+        "computer_visual_max_steps": 12,
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -1172,11 +1180,17 @@ class DeskBotApp:
         self.pass_var = tk.StringVar(value="")
 
         # Phase 2 AI Variables
+        init_ai_preset = normalize_ai_preset_name(self.cfg.get("ai_preset", ""))
+        self._ai_provider_keys = dict(self.cfg.get("ai_provider_keys") or {})
+        self._last_ai_preset = init_ai_preset
         self.ai_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("ai_enabled", True)))
-        self.ai_preset_var = tk.StringVar(value=self.cfg.get("ai_preset", "本地 Ollama (免Key/推荐5070Ti)"))
-        self.ai_base_url_var = tk.StringVar(value=self.cfg.get("ai_base_url", "http://localhost:11434/v1"))
-        self.ai_api_key_var = tk.StringVar(value=self.cfg.get("ai_api_key", "ollama"))
-        self.ai_model_var = tk.StringVar(value=self.cfg.get("ai_model", "qwen2.5vl:7b"))
+        self.ai_preset_var = tk.StringVar(value=init_ai_preset)
+        self.ai_base_url_var = tk.StringVar(value=self.cfg.get("ai_base_url") or AI_PRESETS[init_ai_preset]["base_url"])
+        self.ai_api_key_var = tk.StringVar(value=self.cfg.get("ai_api_key", ""))
+        init_ai_model = str(self.cfg.get("ai_model") or AI_PRESETS[init_ai_preset]["model"])
+        if init_ai_preset.startswith("DeepSeek") and init_ai_model == "deepseek-chat":
+            init_ai_model = "deepseek-flash"
+        self.ai_model_var = tk.StringVar(value=init_ai_model)
         self.wake_words_var = tk.StringVar(value=self.cfg.get("wake_words", "小智,你好小智,机器人"))
         self.free_talk_var = tk.BooleanVar(value=bool(self.cfg.get("free_talk", False)))
         init_mode = str(self.cfg.get("dialog_mode") or ("free_talk" if self.cfg.get("free_talk") else "natural"))
@@ -1236,8 +1250,14 @@ class DeskBotApp:
 
         # v2.0 公共大脑核心引擎（所有硬件路线共享）
         self.screen_read_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("screen_read_enabled", False)))
+        self.screen_allow_all_var = tk.BooleanVar(value=bool(self.cfg.get("screen_allow_all", False)))
         self.computer_use_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("computer_use_enabled", False)))
         self.computer_l2_auto_var = tk.BooleanVar(value=bool(self.cfg.get("computer_l2_auto", False)))
+        self.computer_prewarm_var = tk.BooleanVar(value=bool(self.cfg.get("computer_prewarm_ocr", True)))
+        self.computer_gpu_ocr_var = tk.BooleanVar(value=bool(self.cfg.get("computer_gpu_ocr", False)))
+        self.computer_local_vlm_var = tk.BooleanVar(value=bool(self.cfg.get("computer_local_vlm_enabled", False)))
+        self.computer_local_vlm_model_var = tk.StringVar(value=str(self.cfg.get("computer_local_vlm_model", "") or ""))
+        self.computer_max_steps_var = tk.IntVar(value=max(4, min(25, int(self.cfg.get("computer_visual_max_steps", 12) or 12))))
 
         self.memory_store = MemoryGraphStore(
             db_path=os.path.join(APP_DIR, "lumo_memory.db"),
@@ -1247,6 +1267,7 @@ class DeskBotApp:
         self.screen_guard = WhitelistScreenGuard(
             whitelist=list(self.cfg.get("screen_whitelist") or DEFAULT_SCREEN_WHITELIST),
             enabled=bool(self.cfg.get("screen_read_enabled", False)),
+            allow_all=bool(self.cfg.get("screen_allow_all", False)),
             on_log=self.log,
         )
         self.computer_ctrl = DualTrackComputerController(
@@ -1259,6 +1280,13 @@ class DeskBotApp:
         self.computer_ctrl.set_policy(
             enabled=bool(self.cfg.get("computer_use_enabled", False)),
             allow_l2_auto=bool(self.cfg.get("computer_l2_auto", False)),
+        )
+        self.computer_ctrl.set_accel_policy(
+            speculative_prewarm=bool(self.cfg.get("computer_prewarm_ocr", True)),
+            gpu_ocr_enabled=bool(self.cfg.get("computer_gpu_ocr", False)),
+            local_vlm_enabled=bool(self.cfg.get("computer_local_vlm_enabled", False)),
+            local_vlm_model=str(self.cfg.get("computer_local_vlm_model", "") or ""),
+            visual_max_steps=int(self.computer_max_steps_var.get()),
         )
         self.ai.attach_v2_brain(
             memory_store=self.memory_store,
@@ -1400,6 +1428,10 @@ class DeskBotApp:
             "ai_enabled": bool(self.ai_enabled_var.get()),
             "ai_base_url": self.ai_base_url_var.get().strip(),
             "ai_api_key": self.ai_api_key_var.get().strip(),
+            "ai_provider_keys": {
+                **self._ai_provider_keys,
+                **({self.ai_preset_var.get(): self.ai_api_key_var.get().strip()} if self.ai_api_key_var.get().strip() else {}),
+            },
             "ai_model": self.ai_model_var.get().strip(),
             "wake_words": self.wake_words_var.get().strip(),
             "free_talk": (dmode == "free_talk"),
@@ -1456,10 +1488,16 @@ class DeskBotApp:
             guard=self.screen_guard,
             controller=self.computer_ctrl,
             screen_enabled_var=self.screen_read_enabled_var,
+            allow_all_var=self.screen_allow_all_var,
             ctrl_enabled_var=self.computer_use_enabled_var,
             l2_auto_var=self.computer_l2_auto_var,
             on_policy_change=self._persist_cfg,
             on_log=self.log,
+            prewarm_var=self.computer_prewarm_var,
+            gpu_ocr_var=self.computer_gpu_ocr_var,
+            local_vlm_var=self.computer_local_vlm_var,
+            local_vlm_model_var=self.computer_local_vlm_model_var,
+            max_steps_var=self.computer_max_steps_var,
         )
         nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -1618,11 +1656,29 @@ class DeskBotApp:
         self.lbl_wifi_target = ttk.Label(r3, text="目标: 自动选择", font=("微软雅黑", 8), foreground="#2563eb")
         self.lbl_wifi_target.pack(side="left", padx=(4, 0))
 
-        # 4. 日志区
+        # 4. 日志区（智能跟随滚动：往上翻看旧日志时绝不强行拉回底部）
         frm_log = ttk.LabelFrame(parent, text="系统运行日志", padding=6)
         frm_log.pack(fill="both", expand=True, **pad)
-        self.txt_log = tk.Text(frm_log, height=10, font=("Consolas", 9), state="disabled")
-        self.txt_log.pack(fill="both", expand=True)
+        log_bar = ttk.Frame(frm_log)
+        log_bar.pack(fill="x", pady=(0, 4))
+        self.log_autoscroll_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            log_bar,
+            text="在底部时自动跟随新日志（向上滚动翻阅时自动暂停，不抢视野）",
+            variable=self.log_autoscroll_var,
+        ).pack(side="left")
+        ttk.Button(log_bar, text="清空", width=6, command=self._clear_log_view).pack(side="right", padx=(4, 0))
+        ttk.Button(log_bar, text="⬇ 回到底部", width=10, command=self._scroll_log_bottom).pack(side="right")
+
+        log_wrap = ttk.Frame(frm_log)
+        log_wrap.pack(fill="both", expand=True)
+        log_sb = ttk.Scrollbar(log_wrap, orient="vertical")
+        log_sb.pack(side="right", fill="y")
+        self.txt_log = tk.Text(
+            log_wrap, height=10, font=("Consolas", 9), state="disabled", yscrollcommand=log_sb.set
+        )
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        log_sb.config(command=self.txt_log.yview)
 
     def _build_ai_tab(self, parent):
         pad = {"padx": 8, "pady": 5}
@@ -1692,76 +1748,64 @@ class DeskBotApp:
         self.lbl_att_live.pack(anchor="w", pady=(3, 0))
         self._refresh_vp_ui()
 
-        # 2. 模型与语音配置
-        frm_m = ttk.LabelFrame(parent, text="大模型后端配置（支持本地 Ollama / 免费云端视觉 API 一键切换）", padding=8)
+        # 2. 模型与语音配置（精简为 3 行消费者级布局，接口 URL/集群/本机检测归入二级「⚙ 高级设置」）
+        frm_m = ttk.LabelFrame(parent, text="大模型与语音配置（选好服务商并填 API Key 即可开聊，URL 在「高级设置」里调整）", padding=8)
         frm_m.pack(fill="x", **pad)
 
+        # 第 1 行：服务商 + 模型下拉 + 高级设置 + 保存
         r_p = ttk.Frame(frm_m)
-        r_p.pack(fill="x", pady=2)
-        ttk.Label(r_p, text="服务商预设:").pack(side="left")
-        cmb_preset = ttk.Combobox(r_p, textvariable=self.ai_preset_var, values=list(AI_PRESETS.keys()), width=30, state="readonly")
-        cmb_preset.pack(side="left", padx=6)
+        r_p.pack(fill="x", pady=3)
+        ttk.Label(r_p, text="服务商:").pack(side="left")
+        cmb_preset = ttk.Combobox(r_p, textvariable=self.ai_preset_var, values=list(AI_PRESETS.keys()), width=28, state="readonly")
+        cmb_preset.pack(side="left", padx=4)
         cmb_preset.bind("<<ComboboxSelected>>", self._on_preset_change)
-        ttk.Button(r_p, text="检测本机 Ollama 模型", command=self._detect_ollama).pack(side="left", padx=4)
-        ttk.Button(r_p, text="保存 AI 配置", command=self._save_ai_cfg).pack(side="right")
 
-        r_u = ttk.Frame(frm_m)
-        r_u.pack(fill="x", pady=3)
-        ttk.Label(r_u, text="Base URL:").pack(side="left")
-        ttk.Entry(r_u, textvariable=self.ai_base_url_var, width=40).pack(side="left", padx=4)
-        ttk.Label(r_u, text="模型:").pack(side="left", padx=(6, 0))
-        self.cmb_model = ttk.Combobox(r_u, textvariable=self.ai_model_var, width=22)
+        ttk.Label(r_p, text="模型:").pack(side="left", padx=(6, 0))
+        init_models = list(AI_PRESETS.get(self.ai_preset_var.get(), {}).get("models") or [])
+        self.cmb_model = ttk.Combobox(r_p, textvariable=self.ai_model_var, values=init_models, width=26)
         self.cmb_model.pack(side="left", padx=4)
+        self.cmb_model.bind("<<ComboboxSelected>>", lambda _e: self._persist_cfg())
 
+        ttk.Button(r_p, text="保存 AI 配置", command=self._save_ai_cfg).pack(side="right")
+        ttk.Button(r_p, text="⚙ 高级设置", command=self._open_ai_advanced_dialog).pack(side="right", padx=(0, 6))
+
+        # 第 2 行：API Key + 唤醒词
         r_k = ttk.Frame(frm_m)
         r_k.pack(fill="x", pady=3)
         ttk.Label(r_k, text="API Key:").pack(side="left")
-        ttk.Entry(r_k, textvariable=self.ai_api_key_var, width=32, show="*").pack(side="left", padx=4)
-        ttk.Label(r_k, text="唤醒词:").pack(side="left", padx=(8, 0))
-        ttk.Entry(r_k, textvariable=self.wake_words_var, width=24).pack(side="left", padx=4)
+        ttk.Entry(r_k, textvariable=self.ai_api_key_var, width=42, show="*").pack(side="left", padx=4)
+        ttk.Label(r_k, text="唤醒词:").pack(side="left", padx=(10, 0))
+        ttk.Entry(r_k, textvariable=self.wake_words_var, width=26).pack(side="left", padx=4, fill="x", expand=True)
 
+        # 第 3 行：语音合成 + 音色 + 试听 + TTS Key + 识别模型
         r_v = ttk.Frame(frm_m)
         r_v.pack(fill="x", pady=3)
-        ttk.Label(r_v, text="语音合成(TTS):").pack(side="left")
+        ttk.Label(r_v, text="语音合成:").pack(side="left")
         provider_labels = [lbl for _pid, lbl in TTS_PROVIDERS]
         self.cmb_tts_provider = ttk.Combobox(
-            r_v, textvariable=self.tts_provider_label_var, values=provider_labels, width=36, state="readonly"
+            r_v, textvariable=self.tts_provider_label_var, values=provider_labels, width=28, state="readonly"
         )
         self.cmb_tts_provider.pack(side="left", padx=4)
         self.cmb_tts_provider.bind("<<ComboboxSelected>>", self._on_tts_provider_change)
 
-        ttk.Label(r_v, text="音色:").pack(side="left", padx=(6, 0))
+        ttk.Label(r_v, text="音色:").pack(side="left", padx=(4, 0))
         init_voices = [f"{lbl} [{vid}]" for vid, lbl in get_provider_voices(self._current_tts_pid())]
         self.cmb_tts_voice = ttk.Combobox(
-            r_v, textvariable=self.tts_voice_label_var, values=init_voices, width=30
+            r_v, textvariable=self.tts_voice_label_var, values=init_voices, width=22
         )
         self.cmb_tts_voice.pack(side="left", padx=4)
         self.cmb_tts_voice.bind("<<ComboboxSelected>>", lambda _e: self._persist_cfg())
-        ttk.Button(r_v, text="试听", width=6, command=self._test_tts_voice).pack(side="left", padx=2)
+        ttk.Button(r_v, text="试听", width=5, command=self._test_tts_voice).pack(side="left", padx=2)
 
-        r_v2 = ttk.Frame(frm_m)
-        r_v2.pack(fill="x", pady=2)
-        ttk.Label(r_v2, text="TTS Key:").pack(side="left")
-        ttk.Entry(r_v2, textvariable=self.tts_api_key_var, width=24, show="*").pack(side="left", padx=4)
-        ttk.Label(r_v2, text="TTS模型/集群:").pack(side="left", padx=(4, 0))
-        ttk.Entry(r_v2, textvariable=self.tts_model_var, width=20).pack(side="left", padx=4)
-        ttk.Label(r_v2, text="识别模型:").pack(side="left", padx=(6, 0))
-        self.cmb_asr = ttk.Combobox(r_v2, textvariable=self.asr_model_var, values=ASR_MODEL_CHOICES,
-                                    width=7, state="readonly")
-        self.cmb_asr.pack(side="left", padx=4)
+        ttk.Label(r_v, text="TTS Key:").pack(side="left", padx=(6, 0))
+        ttk.Entry(r_v, textvariable=self.tts_api_key_var, width=16, show="*").pack(side="left", padx=3)
+
+        ttk.Label(r_v, text="识别:").pack(side="left", padx=(4, 0))
+        self.cmb_asr = ttk.Combobox(r_v, textvariable=self.asr_model_var, values=ASR_MODEL_CHOICES,
+                                    width=6, state="readonly")
+        self.cmb_asr.pack(side="left", padx=2)
         self.cmb_asr.bind("<<ComboboxSelected>>", self._on_asr_model_change)
-
-        r_v3 = ttk.Frame(frm_m)
-        r_v3.pack(fill="x", pady=(1, 2))
-        ttk.Label(r_v3, text="TTS接口URL:").pack(side="left")
-        ttk.Entry(r_v3, textvariable=self.tts_base_url_var, width=48).pack(side="left", padx=4)
-        self.lbl_tts_hint = ttk.Label(
-            r_v3,
-            text=get_provider_defaults(self._current_tts_pid())["key_hint"],
-            font=("微软雅黑", 8),
-            foreground="#64748b",
-        )
-        self.lbl_tts_hint.pack(side="left", padx=6)
+        self.lbl_tts_hint = None
 
         # 3. 互动对话区 + 800x600 高清抓拍预览
         frm_body = ttk.Frame(parent)
@@ -2022,16 +2066,88 @@ class DeskBotApp:
 
     # ---------------- AI 界面交互 ----------------
     def _on_preset_change(self, _evt=None):
+        old_name = getattr(self, "_last_ai_preset", "")
+        old_key = self.ai_api_key_var.get().strip()
+        if old_name and old_key:
+            self._ai_provider_keys[old_name] = old_key
+
         name = self.ai_preset_var.get()
+        self._last_ai_preset = name
         p = AI_PRESETS.get(name)
         if p:
             if p["base_url"]:
                 self.ai_base_url_var.set(p["base_url"])
+            models = list(p.get("models") or [])
+            if hasattr(self, "cmb_model"):
+                self.cmb_model["values"] = models
             if p["model"]:
                 self.ai_model_var.set(p["model"])
-            if p["api_key"]:
-                self.ai_api_key_var.set(p["api_key"])
+            saved_key = self._ai_provider_keys.get(name, "")
+            self.ai_api_key_var.set(saved_key if saved_key else p["api_key"])
             self._persist_cfg()
+            self.log(f"[AI配置] 已切换服务商: {name}（默认模型: {self.ai_model_var.get()}）")
+
+    def _open_ai_advanced_dialog(self):
+        """二级「⚙ 高级设置」弹窗：收纳 Base URL、TTS 接口 URL、TTS 模型/集群与本机 Ollama 检测。"""
+        win = tk.Toplevel(self.root)
+        win.title("⚙ AI 与语音高级设置")
+        win.geometry("580x270")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        pad = {"padx": 12, "pady": 6}
+        frm_llm = ttk.LabelFrame(win, text="大模型接口高级选项（仅自定义中转/代理或本地 Ollama 时需要修改）", padding=8)
+        frm_llm.pack(fill="x", **pad)
+
+        r1 = ttk.Frame(frm_llm)
+        r1.pack(fill="x", pady=3)
+        ttk.Label(r1, text="Base URL:", width=12).pack(side="left")
+        ttk.Entry(r1, textvariable=self.ai_base_url_var).pack(side="left", fill="x", expand=True, padx=4)
+
+        r2 = ttk.Frame(frm_llm)
+        r2.pack(fill="x", pady=(4, 0))
+        ttk.Button(r2, text="检测本机 Ollama 模型", command=self._detect_ollama).pack(side="left", padx=(0, 6))
+
+        def _reset_urls():
+            p = AI_PRESETS.get(self.ai_preset_var.get(), {})
+            if p.get("base_url"):
+                self.ai_base_url_var.set(p["base_url"])
+            tinfo = get_provider_defaults(self._current_tts_pid())
+            self.tts_base_url_var.set(tinfo["base_url"])
+            self.tts_model_var.set(tinfo["model"])
+            self._persist_cfg()
+
+        ttk.Button(r2, text="恢复当前服务商默认地址", command=_reset_urls).pack(side="left")
+
+        frm_tts = ttk.LabelFrame(win, text="语音合成 (TTS) 高级选项", padding=8)
+        frm_tts.pack(fill="x", **pad)
+
+        t1 = ttk.Frame(frm_tts)
+        t1.pack(fill="x", pady=3)
+        ttk.Label(t1, text="TTS 接口 URL:", width=12).pack(side="left")
+        ttk.Entry(t1, textvariable=self.tts_base_url_var).pack(side="left", fill="x", expand=True, padx=4)
+
+        t2 = ttk.Frame(frm_tts)
+        t2.pack(fill="x", pady=3)
+        ttk.Label(t2, text="TTS 模型/集群:", width=12).pack(side="left")
+        ttk.Entry(t2, textvariable=self.tts_model_var, width=24).pack(side="left", padx=4)
+        ttk.Label(
+            t2,
+            text=get_provider_defaults(self._current_tts_pid())["key_hint"],
+            font=("微软雅黑", 8),
+            foreground="#64748b",
+        ).pack(side="left", padx=6)
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=12, pady=(4, 10))
+
+        def _save_close():
+            self._save_ai_cfg()
+            win.destroy()
+
+        ttk.Button(btns, text="保存并关闭", command=_save_close).pack(side="right")
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right", padx=(0, 6))
 
     def _detect_ollama(self):
         def _work():
@@ -2068,8 +2184,11 @@ class DeskBotApp:
         if hasattr(self, "cmb_tts_voice"):
             self.cmb_tts_voice["values"] = vlabels
         self.tts_voice_label_var.set(vlabels[0] if vlabels else "")
-        if hasattr(self, "lbl_tts_hint"):
-            self.lbl_tts_hint.config(text=info["key_hint"])
+        if getattr(self, "lbl_tts_hint", None) is not None:
+            try:
+                self.lbl_tts_hint.config(text=info["key_hint"])
+            except Exception:
+                pass
         self._persist_cfg()
         self.log(f"[TTS] 已切换语音合成供应商: {provider_id_to_label(pid)}")
 
@@ -2489,6 +2608,21 @@ class DeskBotApp:
         ts = time.strftime("%H:%M:%S")
         self.log_q.put(f"[{ts}] {msg}")
 
+    def _scroll_log_bottom(self):
+        try:
+            self.log_autoscroll_var.set(True)
+            self.txt_log.see("end")
+        except Exception:
+            pass
+
+    def _clear_log_view(self):
+        try:
+            self.txt_log.config(state="normal")
+            self.txt_log.delete("1.0", "end")
+            self.txt_log.config(state="disabled")
+        except Exception:
+            pass
+
     def _run_async(self, fn):
         threading.Thread(target=fn, daemon=True).start()
 
@@ -2509,6 +2643,10 @@ class DeskBotApp:
             "ai_preset": self.ai_preset_var.get(),
             "ai_base_url": self.ai_base_url_var.get().strip(),
             "ai_api_key": self.ai_api_key_var.get().strip(),
+            "ai_provider_keys": {
+                **self._ai_provider_keys,
+                **({self.ai_preset_var.get(): self.ai_api_key_var.get().strip()} if self.ai_api_key_var.get().strip() else {}),
+            },
             "ai_model": self.ai_model_var.get().strip(),
             "wake_words": self.wake_words_var.get().strip(),
             "free_talk": (self.dialog_mode_var.get() == "free_talk"),
@@ -2528,9 +2666,15 @@ class DeskBotApp:
             "tts_voice": self._voice_label_to_id(self.tts_voice_label_var.get()),
             "asr_model": self.asr_model_var.get().strip() or "base",
             "screen_read_enabled": bool(self.screen_read_enabled_var.get()),
+            "screen_allow_all": bool(self.screen_allow_all_var.get()),
             "screen_whitelist": list(self.screen_guard.whitelist),
             "computer_use_enabled": bool(self.computer_use_enabled_var.get()),
             "computer_l2_auto": bool(self.computer_l2_auto_var.get()),
+            "computer_prewarm_ocr": bool(self.computer_prewarm_var.get()),
+            "computer_gpu_ocr": bool(self.computer_gpu_ocr_var.get()),
+            "computer_local_vlm_enabled": bool(self.computer_local_vlm_var.get()),
+            "computer_local_vlm_model": self.computer_local_vlm_model_var.get().strip(),
+            "computer_visual_max_steps": max(4, min(25, int(self.computer_max_steps_var.get()))),
         })
         save_config(self.cfg)
 
@@ -3690,19 +3834,26 @@ class DeskBotApp:
             self._refresh_ai_cfg_cache()
             self._refresh_device_list()
 
-        while not self.log_q.empty():
-            line = self.log_q.get_nowait()
+        if not self.log_q.empty():
+            at_bottom = (self.txt_log.yview()[1] >= 0.985)
+            lines_batch = []
+            while not self.log_q.empty():
+                lines_batch.append(self.log_q.get_nowait())
             self.txt_log.config(state="normal")
-            self.txt_log.insert("end", line + "\n")
-            self.txt_log.see("end")
+            self.txt_log.insert("end", "\n".join(lines_batch) + "\n")
+            if self.log_autoscroll_var.get() and at_bottom:
+                self.txt_log.see("end")
             self.txt_log.config(state="disabled")
 
-        while not self.chat_q.empty():
-            role, ts, text = self.chat_q.get_nowait()
-            prefix = "你: " if role == "user" else ("小智: " if role == "ai" else "[系统] ")
+        if not self.chat_q.empty():
+            chat_at_bottom = (self.txt_chat.yview()[1] >= 0.985)
             self.txt_chat.config(state="normal")
-            self.txt_chat.insert("end", f"[{ts}] {prefix}{text}\n", role)
-            self.txt_chat.see("end")
+            while not self.chat_q.empty():
+                role, ts, text = self.chat_q.get_nowait()
+                prefix = "你: " if role == "user" else ("小智: " if role == "ai" else "[系统] ")
+                self.txt_chat.insert("end", f"[{ts}] {prefix}{text}\n", role)
+            if chat_at_bottom:
+                self.txt_chat.see("end")
             self.txt_chat.config(state="disabled")
 
         if self._guard_input_cache and (self.disp.is_dimmed or self.disp.is_screen_off):

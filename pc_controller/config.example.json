@@ -9,10 +9,10 @@
   "active_id": "",
   "start_minimized": true,
   "ai_enabled": true,
-  "ai_preset": "智谱 GLM-4V-Flash (免费视觉额度)",
-  "ai_base_url": "https://open.bigmodel.cn/api/paas/v4",
+  "ai_preset": "DeepSeek (多模态视觉 · 极速推荐)",
+  "ai_base_url": "https://api.deepseek.com/v1",
   "ai_api_key": "",
-  "ai_model": "glm-4v-flash",
+  "ai_model": "deepseek-flash",
   "wake_words": "哦莫,Lumo,小智,你好小智,机器人",
   "free_talk": false,
   "dialog_mode": "natural",
@@ -28,6 +28,7 @@
   "tts_volume": 0.85,
   "asr_model": "small",
   "screen_read_enabled": false,
+  "screen_allow_all": false,
   "screen_whitelist": [
     "msedge.exe",
     "chrome.exe",
@@ -40,5 +41,10 @@
     "dingtalk.exe"
   ],
   "computer_use_enabled": false,
-  "computer_l2_auto": false
+  "computer_l2_auto": false,
+  "computer_prewarm_ocr": true,
+  "computer_gpu_ocr": false,
+  "computer_local_vlm_enabled": false,
+  "computer_local_vlm_model": "",
+  "computer_visual_max_steps": 12
 }

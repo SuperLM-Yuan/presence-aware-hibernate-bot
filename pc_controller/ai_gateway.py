@@ -313,42 +313,68 @@ AI_ST_SPEAKING = 3
 AI_ST_CURIOUS = 4
 
 AI_PRESETS = {
-    "本地 Ollama (免Key/推荐5070Ti)": {
-        "base_url": "http://localhost:11434/v1",
-        "model": "qwen2.5vl:7b",
-        "api_key": "ollama",
+    "DeepSeek (多模态视觉 · 极速推荐)": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-flash",
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
+        "api_key": "",
     },
-    "智谱 GLM-4V-Flash (免费视觉额度)": {
+    "智谱 GLM (免费视觉额度)": {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "model": "glm-4v-flash",
+        "models": ["glm-4v-flash", "glm-4.5v", "glm-4-flash"],
         "api_key": "",
     },
-    "通义千问 Qwen-VL (阿里云)": {
+    "通义千问 (阿里云)": {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "model": "qwen-vl-plus",
+        "models": ["qwen-vl-plus", "qwen-vl-max", "qwen-turbo", "qwen-plus"],
         "api_key": "",
     },
-    "豆包视觉 (火山方舟)": {
+    "火山豆包 (方舟)": {
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "model": "doubao-1-5-vision-pro-32k-250115",
+        "models": ["doubao-1-5-vision-pro-32k-250115", "doubao-1-5-ui-tars-250428"],
         "api_key": "",
     },
-    "Gemini 2.5 Flash (OpenAI兼容)": {
+    "Google Gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "model": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
         "api_key": "",
     },
-    "DeepSeek (纯文本聊天)": {
-        "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat",
-        "api_key": "",
+    "本地 Ollama (免Key/GPU加速)": {
+        "base_url": "http://localhost:11434/v1",
+        "model": "qwen2.5vl:7b",
+        "models": ["qwen2.5vl:7b", "qwen2.5:7b", "gemma3:12b"],
+        "api_key": "ollama",
     },
-    "自定义 OpenAI 兼容 API": {
+    "自定义 OpenAI 兼容接口": {
         "base_url": "",
         "model": "",
+        "models": [],
         "api_key": "",
     },
 }
+
+_LEGACY_PRESET_MAP = {
+    "DeepSeek (纯文本聊天)": "DeepSeek (多模态视觉 · 极速推荐)",
+    "智谱 GLM-4V-Flash (免费视觉额度)": "智谱 GLM (免费视觉额度)",
+    "通义千问 Qwen-VL (阿里云)": "通义千问 (阿里云)",
+    "豆包视觉 (火山方舟)": "火山豆包 (方舟)",
+    "Gemini 2.5 Flash (OpenAI兼容)": "Google Gemini",
+    "本地 Ollama (免Key/推荐5070Ti)": "本地 Ollama (免Key/GPU加速)",
+    "自定义 OpenAI 兼容 API": "自定义 OpenAI 兼容接口",
+}
+
+
+def normalize_ai_preset_name(name: str) -> str:
+    n = (name or "").strip()
+    if n in AI_PRESETS:
+        return n
+    if n in _LEGACY_PRESET_MAP:
+        return _LEGACY_PRESET_MAP[n]
+    return "DeepSeek (多模态视觉 · 极速推荐)"
 
 # TTS 音色列表由 kokoro_tts.KOKORO_VOICES（Apache 2.0 本地离线可商用）提供并重导出为 TTS_VOICES
 
@@ -546,6 +572,14 @@ class AiVoiceGateway:
         self.memory_store = memory_store
         self.screen_guard = screen_guard
         self.computer_ctrl = computer_ctrl
+        if self.computer_ctrl is not None:
+            def _keepalive_board():
+                with self._conns_lock:
+                    conns = list(self._conns.values())
+                for c in conns:
+                    if c.connected and not c.stop_flag:
+                        c.send_packet(PKT_AI_STATE, bytes([AI_ST_THINKING]), send_timeout=1.5)
+            self.computer_ctrl.on_keepalive = _keepalive_board
         if on_memory_changed:
             self.on_memory_changed = on_memory_changed
 
@@ -672,7 +706,27 @@ class AiVoiceGateway:
         threading.Thread(target=self._ping_loop, daemon=True, name="ai_ping").start()
         threading.Thread(target=self._preload_asr, daemon=True, name="ai_preload").start()
         threading.Thread(target=self._tts_worker, daemon=True, name="ai_tts").start()
+        threading.Thread(target=self._prewarm_quick_acks, daemon=True, name="tts_ack_warm").start()
         self._refresh_status()
+
+    def _prewarm_quick_acks(self):
+        """启动后台静默预合成“好啦！”，让第一次控电脑回应就 0.0s 秒播！"""
+        time.sleep(2.0)
+        if not HAS_TTS:
+            return
+        try:
+            cfg = self.get_cfg()
+            pid = cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
+            voice = cfg.get("tts_voice", TTS_VOICES[0][0])
+            vol = float(cfg.get("tts_volume", 0.85))
+            p = "好啦！"
+            key = (pid, voice, round(vol, 2), p)
+            if key not in self._tts_cache:
+                pcm, _dt, dur, used = self.tts_mgr.synthesize_pcm16(p, cfg, voice_override=voice, volume_override=vol)
+                if pcm:
+                    self._tts_cache[key] = (pcm, dur, used)
+        except Exception:
+            pass
 
     def _tts_worker(self):
         """独立线程播报，配合 _turn_gen 最新优先淘汰，绝不堆叠过期回复导致慢两拍。"""
@@ -952,12 +1006,27 @@ class AiVoiceGateway:
                     elif pkt_type == PKT_MIC_PCM:
                         if len(mic_buf) == 0:
                             mic_start_t = time.time()
+                            c._prewarmed_this_seg = False
                         if len(mic_buf) < 16000 * 2 * 12:
                             mic_buf.extend(payload)
                         c.mic_bytes += len(payload)
                         nowt = time.time()
                         c.in_speech = True
                         c.last_mic_rx_t = nowt
+                        # ⚡ 仅在处于连续对话窗口内且语音满 0.65s 时才后台预热 OCR，避免环境杂音反复空转吃 CPU！
+                        in_followup_now = time.time() < self._followup_until.get(c.ip, 0.0)
+                        if (
+                            not getattr(c, "_prewarmed_this_seg", False)
+                            and in_followup_now
+                            and len(mic_buf) >= int(16000 * 2 * 0.65)
+                            and self.computer_ctrl is not None
+                            and not self.voiceprint.is_enrolling()
+                        ):
+                            c._prewarmed_this_seg = True
+                            try:
+                                self.computer_ctrl.prewarm_screen_cache("speech_start")
+                            except Exception:
+                                pass
                         if self.voiceprint.is_enrolling() and mic_start_t >= self.voiceprint.enroll_accept_after() and (nowt - getattr(c, "_vp_ui_t", 0.0) >= 0.25):
                             c._vp_ui_t = nowt
                             self.voiceprint.notify_stage("recording", f"{len(mic_buf) / 32000.0:.1f}s")
@@ -985,6 +1054,17 @@ class AiVoiceGateway:
                         if len(mic_buf) >= 16000 * 2 * 0.45:
                             pcm_copy = bytes(mic_buf)
                             _save_debug_wav(pcm_copy)
+                            # 仅当用户注视机器人（>=40%）或处于连续追问窗口内时才预热 OCR，彻底屏蔽未看机器人的环境杂音！
+                            g_look_ok = bool(gaze_snap and gaze_snap.valid and gaze_snap.best_look >= 40)
+                            if (
+                                self.computer_ctrl is not None
+                                and not self.voiceprint.is_enrolling()
+                                and (g_look_ok or time.time() < self._followup_until.get(c.ip, 0.0))
+                            ):
+                                try:
+                                    self.computer_ctrl.prewarm_screen_cache("speech_end")
+                                except Exception:
+                                    pass
                             if self.voiceprint.is_enrolling() and seg_start_t >= self.voiceprint.enroll_accept_after():
                                 self.voiceprint.notify_stage("analyzing", f"{dur:.1f}s")
                             try:
@@ -1219,6 +1299,7 @@ class AiVoiceGateway:
             "不要使用任何 Markdown 符号、编号列表或星号。"
             "如果附带了摄像头照片，直接用一句话说出你看到的主要物体并回答用户问题，不要罗列细节。"
             "如果用户的话听不清或无意义，就轻松地问一句“没听清，你再说一遍？”，"
+            "【诚实铁律】你本身不能直接操作电脑；如果系统工具没有替你执行，绝不允许撒谎说“好的我已经帮你打开/移动/关闭了”，应诚实告知还没做到或提醒在控制中心开启控电脑开关。"
             "绝对不要道歉，不要说“我之前的回答有误”这类话，也不要把语音识别的错字当成用户真的说了那个词。"
         )
         if self.memory_store is not None:
@@ -1258,6 +1339,9 @@ class AiVoiceGateway:
             "max_tokens": 145 if ("多句统一回复" in extra_system) else 95,
             "temperature": 0.45 if extra_system else 0.6,
         }
+        # DeepSeek V4 / deepseek-flash 默认开启深度思考模式，语音对话场景需关闭以实现低延迟秒答
+        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
+            body["thinking"] = {"type": "disabled"}
 
         last_err = None
         resp = None
@@ -1298,7 +1382,33 @@ class AiVoiceGateway:
             self.log("[TTS] 语音合成模块未就绪，跳过语音播报")
             return
         c = self._get_conn(ip)
-        if not c or not c.connected:
+        if not c:
+            return
+        # 长程任务结束后若通道刚断或长时间未收到回包，先验活/等待重连（最多 4.5s），绝不把“好啦！”扔进死掉的半开 socket！
+        if not c.connected:
+            dl_re = time.time() + 4.5
+            while time.time() < dl_re and not c.stop_flag and self.running:
+                if c.connected:
+                    break
+                time.sleep(0.15)
+        elif (time.time() - getattr(c, "last_rx_t", 0.0)) > 9.0:
+            rx_before = getattr(c, "last_rx_t", 0.0)
+            ok_ping = c.send_packet(PKT_PING, b"", send_timeout=2.0)
+            if ok_ping:
+                dl_p = time.time() + 1.0
+                while time.time() < dl_p and c.connected:
+                    if getattr(c, "last_rx_t", 0.0) > rx_before:
+                        break
+                    time.sleep(0.05)
+            if (not ok_ping) or (getattr(c, "last_rx_t", 0.0) <= rx_before):
+                self.log(f"[TTS][{c.name}] 检测到长任务后通道半开，自动刷新重连后再播报…")
+                c.close()
+                dl_re = time.time() + 5.0
+                while time.time() < dl_re and not c.stop_flag and self.running:
+                    if c.connected:
+                        break
+                    time.sleep(0.15)
+        if not c.connected:
             return
         spoken = clean_for_tts(text)
         if not spoken:
@@ -1377,7 +1487,7 @@ class AiVoiceGateway:
 
     def _enqueue_tts(self, ip: str, text: str, cfg: dict, post_state: int = AI_ST_IDLE):
         c = self._get_conn(ip)
-        if not c or not c.connected:
+        if not c:
             return
         self._turn_gen += 1
         gen = self._turn_gen
@@ -1434,17 +1544,23 @@ class AiVoiceGateway:
         best_gaze = first_gaze
         asr_model = cfg.get("asr_model", "base")
 
-        # 快捷控电脑短指令（如“打开微信”“调大音量”）且当前没在继续说话 -> 仅等 0.30s 快速响应；
+        # 快捷控电脑单句指令（如“打开微信”“打开第一个Word文档”“回到WPS首页”）且未以未说完连词结尾 -> 仅等 0.35s 快速响应！
         # 正常聊天/倾诉 -> 等待 1.35s 停顿窗，期间只要用户继续开口就自动延长合并！
         is_quick_cmd = False
         try:
-            from computer_use import parse_natural_computer_command
-            if len(first_text) <= 10 and parse_natural_computer_command(first_text) is not None:
+            from computer_use import parse_natural_computer_command, looks_like_computer_intent
+            ft_clean = first_text.strip(" ，,。！!？?")
+            ends_unfinished = ft_clean.endswith(("然后", "并且", "再", "和", "跟", "把", "将", "再把", "还有"))
+            if (
+                len(ft_clean) <= 18
+                and not ends_unfinished
+                and (parse_natural_computer_command(ft_clean) is not None or looks_like_computer_intent(ft_clean))
+            ):
                 is_quick_cmd = True
         except Exception:
             pass
 
-        quiet_window = 0.30 if is_quick_cmd else 1.35
+        quiet_window = 0.35 if is_quick_cmd else 1.35
         max_segs = 6
         turn_deadline = time.time() + 20.0
         last_activity = time.time()
@@ -1659,6 +1775,21 @@ class AiVoiceGateway:
                         self.attention.mark_replied(ip)
                         continue
                     if dec.action == "JUDGE_AND_REPLY":
+                        # 极速直通：若主人正在看机器人（注视>=45%）且命中了控电脑快轨或明确控电脑意图，
+                        # 直接跳过 3~4 秒云端语境裁判，避免“裁判一次 + Agent规划一次”双重云端延迟！
+                        if self.computer_ctrl is not None and self.computer_ctrl.enabled and g_eff.valid and g_eff.best_look >= 45:
+                            try:
+                                from computer_use import parse_multi_computer_commands, looks_like_computer_intent
+                                _f_steps, _f_all = parse_multi_computer_commands(text)
+                                if (_f_steps and _f_all) or looks_like_computer_intent(text):
+                                    self.log(f"[自然感知][{name}] 注视({g_eff.best_look}%)+命中控电脑指令，跳过云端裁判直通执行！")
+                                    self._process_query(text, with_photo=False, speak=True, target_ip=ip, target_name=name, extra_hint=multi_hint)
+                                    self.attention.mark_replied(ip)
+                                    self._followup_until[ip] = time.time() + 18.0
+                                    continue
+                            except Exception:
+                                pass
+
                         # 单次融合 LLM 裁判 + 回复（不提前闪紫灯 THINKING，判 IGNORE 时屏幕保持安静！）
                         self.log(f"[自然感知][{name}] {dec.reason}")
                         t_llm = time.time()
@@ -1688,13 +1819,20 @@ class AiVoiceGateway:
                             continue
 
                         # verdict == "REPLY"
-                        handled_v2, reply_v2, screen_sys_v2, _ = self._try_handle_v2_brain_skill(text, cfg)
+                        handled_v2, ok_v2, reply_v2, screen_sys_v2, _ = self._try_handle_v2_brain_skill(text, cfg)
                         if handled_v2:
                             prefix = f"[{name}] " if (name and len(self._conns) > 1) else ""
-                            self.log(f"[Lumo大脑]{prefix}自然感知直接执行: {reply_v2}")
+                            self.log(f"[Lumo大脑]{prefix}自然感知直接执行(ok={ok_v2}): {reply_v2}")
                             self.on_chat("user", f"{prefix}{text}")
                             self.on_chat("ai", f"{prefix}{reply_v2}")
-                            self._enqueue_tts(ip, reply_v2, cfg, post_state=AI_ST_IDLE)
+                            # 纯动作执行成功简报 0.0s“好啦！”；若用户是在问信息（告诉我/有什么/哪些/总结）或设提醒/记记忆，必须完整读出答案！
+                            _info_ask = any(k in text for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
+                            spoken_v2 = (
+                                "好啦！"
+                                if (ok_v2 and not _info_ask and len(reply_v2) > 8 and "提醒" not in reply_v2 and "记忆" not in reply_v2)
+                                else (reply_v2[:95] + "…" if (not ok_v2 and len(reply_v2) > 95) else reply_v2)
+                            )
+                            self._enqueue_tts(ip, spoken_v2, cfg, post_state=AI_ST_IDLE)
                         elif self._needs_vision(text) or screen_sys_v2:
                             # 需要拍照识物或授权读屏：走标准流程
                             self._process_query(text, with_photo=self._needs_vision(text), speak=True, target_ip=ip, target_name=name, extra_hint=multi_hint)
@@ -1766,7 +1904,7 @@ class AiVoiceGateway:
     def _try_handle_v2_brain_skill(self, query: str, cfg: dict):
         """尝试由 v2.0 公共大脑直接处理：定时提醒 / 记忆沉淀 / 白名单授权读屏 / 双轨控电脑。
 
-        返回 (handled: bool, direct_reply: str, extra_sys: str, extra_jpg: bytes)
+        返回 (handled: bool, ok: bool, direct_reply: str, extra_sys: str, extra_jpg: bytes)
         """
         # 1) 定时提醒自然解析
         if self.memory_store is not None:
@@ -1780,7 +1918,7 @@ class AiVoiceGateway:
                     except Exception:
                         pass
                     rep_cn = "每天" if rem.repeat_rule == "daily" else ("每周" if rem.repeat_rule == "weekly" else "")
-                    return True, f"好的，已设好{rep_cn}{rem.human_time}提醒你{rem.content}。", "", b""
+                    return True, True, f"好的，已设好{rep_cn}{rem.human_time}提醒你{rem.content}。", "", b""
 
                 mem_txt = parse_chinese_memory_save(query)
                 if mem_txt:
@@ -1789,34 +1927,35 @@ class AiVoiceGateway:
                         self.on_memory_changed()
                     except Exception:
                         pass
-                    return True, "记住啦，已经存进我的记忆星图里了。", "", b""
+                    return True, True, "记住啦，已经存进我的记忆星图里了。", "", b""
             except Exception as e:
                 self.log(f"[记忆星图] 意图处理异常: {e}")
 
-        # 2) UIA / 视觉双轨控电脑
+        # 2) UIA / 视觉闭环 ReAct 双轨控电脑
         if self.computer_ctrl is not None and self.computer_ctrl.enabled:
             try:
-                from computer_use import parse_natural_computer_command
-                act = parse_natural_computer_command(query)
-                if act is not None:
-                    res = self.computer_ctrl.execute_action(act)
-                    return True, res.message, "", b""
+                res = self.computer_ctrl.handle_natural_instruction(query)
+                if res is not None:
+                    return True, bool(res.ok), res.message, "", b""
             except Exception as e:
                 self.log(f"[控电脑] 执行异常: {e}")
 
-        # 3) 白名单授权读屏（用户明确问电脑屏幕内容/消息汇总）
-        screen_kw = ("看看我屏幕", "看我屏幕", "读一下屏幕", "屏幕上", "电脑屏幕", "总结一下消息", "汇总一下消息", "当前窗口")
+        # 3) 授权读屏问答（用户明确问电脑屏幕/当前界面/文件夹内容或消息汇总，直接带截图看清页面！）
+        screen_kw = (
+            "看看我屏幕", "看我屏幕", "读一下屏幕", "屏幕上", "电脑屏幕", "总结一下消息", "汇总一下消息", "当前窗口",
+            "这里面有什么", "里面有什么", "里面都有什么", "有哪些文件", "有什么文件", "画面上有", "页面上有", "界面上有",
+        )
         if self.screen_guard is not None and any(k in (query or "") for k in screen_kw):
-            res = self.screen_guard.read_authorized_window(include_screenshot=False)
+            res = self.screen_guard.read_authorized_window(include_screenshot=True)
             if not res.ok:
-                return True, res.error, "", b""
+                return True, False, res.error, "", b""
             extra_sys = (
-                "以下是经过主人白名单授权并脱敏后的电脑屏幕窗口文本摘要，请用一句简短口语帮主人概括重点：\n"
-                + res.text_summary
+                "以下是经过主人授权的当前电脑窗口实时截图与文字摘要，请直接看图并用自然简洁的口语回答主人的问题：\n"
+                + (res.text_summary or "（请直接查看附带的窗口截图）")
             )
-            return False, "", extra_sys, res.jpeg_bytes
+            return False, True, "", extra_sys, res.jpeg_bytes
 
-        return False, "", "", b""
+        return False, False, "", "", b""
 
     def _process_query(self, query: str, with_photo: bool, speak: bool, target_ip: str = "", target_name: str = "", extra_hint: str = ""):
         cfg = self.get_cfg()
@@ -1828,13 +1967,20 @@ class AiVoiceGateway:
         self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_THINKING]))
 
         # v2.0 公共大脑技能优先路由（设提醒 / 记入星图 / 控电脑 / 授权读屏）
-        handled, direct_reply, screen_sys, screen_jpg = self._try_handle_v2_brain_skill(query, cfg)
+        handled, ok_v2, direct_reply, screen_sys, screen_jpg = self._try_handle_v2_brain_skill(query, cfg)
         if handled:
             self.on_chat("user", f"{prefix}{query}")
-            self.log(f"[Lumo大脑]{prefix}直接执行: {direct_reply}")
+            self.log(f"[Lumo大脑]{prefix}直接执行(ok={ok_v2}): {direct_reply}")
             self.on_chat("ai", f"{prefix}{direct_reply}")
+            # 纯动作执行成功简报 0.0s“好啦！”；若用户是在问信息（告诉我/有什么/哪些/总结）或设提醒/记记忆，必须完整读出答案！
+            _info_ask = any(k in query for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
+            spoken_reply = (
+                "好啦！"
+                if (ok_v2 and not _info_ask and len(direct_reply) > 8 and "提醒" not in direct_reply and "记忆" not in direct_reply)
+                else (direct_reply[:95] + "…" if (not ok_v2 and len(direct_reply) > 95) else direct_reply)
+            )
             if speak and c and c.connected:
-                self._enqueue_tts(ip, direct_reply, cfg, post_state=AI_ST_IDLE)
+                self._enqueue_tts(ip, spoken_reply, cfg, post_state=AI_ST_IDLE)
             else:
                 self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
             self._followup_until[ip] = time.time() + 18.0

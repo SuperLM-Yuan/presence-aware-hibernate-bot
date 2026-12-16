@@ -23,11 +23,15 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
+import difflib
+import io
 import json
 import os
 import re
 import subprocess
+import threading
 import time
+import uuid
 import webbrowser
 import winreg
 from dataclasses import dataclass, field
@@ -47,10 +51,203 @@ try:
 except Exception:
     HAS_UIA = False
 
+try:
+    import numpy as np
+    from rapidocr_onnxruntime import RapidOCR
+    HAS_RAPIDOCR = True
+except Exception:
+    HAS_RAPIDOCR = False
+
+_OCR_ENGINE_SINGLETON = None
+_OCR_ENGINE_DEVICE = "none"  # "cuda" | "dml" | "cpu" | "none"
+_OCR_ENGINE_PREFER_GPU: Optional[bool] = None
+_OCR_LOCK = threading.Lock()
+_GPU_STATUS_CACHE: Optional[Dict[str, Any]] = None
+
+
+def detect_gpu_accel_status(check_ollama: bool = True, ollama_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+    """检测本机硬件加速能力（ONNX Runtime GPU Provider / NVIDIA CUDA / 本地 Ollama 视觉模型）。"""
+    global _GPU_STATUS_CACHE
+    providers: List[str] = []
+    try:
+        import onnxruntime as ort
+        providers = list(ort.get_available_providers() or [])
+    except Exception:
+        providers = []
+
+    has_ort_cuda = "CUDAExecutionProvider" in providers
+    has_ort_dml = "DmlExecutionProvider" in providers
+    has_nvidia_hw = has_ort_cuda
+    if not has_nvidia_hw:
+        try:
+            import ctranslate2
+            has_nvidia_hw = int(ctranslate2.get_cuda_device_count()) > 0
+        except Exception:
+            has_nvidia_hw = False
+
+    ollama_online = False
+    ollama_models: List[str] = []
+    ollama_vision_models: List[str] = []
+    if check_ollama:
+        base = (ollama_url or "http://127.0.0.1:11434").strip().rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        try:
+            r = requests.get(f"{base}/api/tags", timeout=1.2)
+            if r.status_code == 200:
+                ollama_online = True
+                for item in (r.json().get("models") or []):
+                    nm = str(item.get("name") or "").strip()
+                    if not nm:
+                        continue
+                    ollama_models.append(nm)
+                    nl = nm.lower()
+                    if any(k in nl for k in ("vl", "vision", "llava", "minicpm-v", "internvl", "ui-tars", "gemma3", "llama3.2-vision", "moondream", "pixtral")):
+                        ollama_vision_models.append(nm)
+        except Exception:
+            pass
+
+    if has_ort_cuda:
+        ocr_hint = "NVIDIA CUDA GPU 就绪"
+    elif has_ort_dml:
+        ocr_hint = "DirectML GPU 就绪"
+    elif has_nvidia_hw:
+        ocr_hint = "CPU 多线程（检测到 N 卡，装 onnxruntime-gpu 可再提速 ~4x）"
+    else:
+        ocr_hint = "CPU 多线程（轻薄本/核显兼容模式）"
+
+    info = {
+        "has_rapidocr": HAS_RAPIDOCR,
+        "ort_providers": providers,
+        "has_ort_cuda": has_ort_cuda,
+        "has_ort_dml": has_ort_dml,
+        "has_nvidia_hw": has_nvidia_hw,
+        "active_ocr_device": _OCR_ENGINE_DEVICE,
+        "ocr_hint": ocr_hint,
+        "ollama_online": ollama_online,
+        "ollama_models": ollama_models,
+        "ollama_vision_models": ollama_vision_models,
+    }
+    _GPU_STATUS_CACHE = info
+    return info
+
+
+def _preload_nvidia_cuda_dlls():
+    """在 Windows 下把 site-packages/nvidia/*/bin 注册进 DLL 搜索路径并调用 ort.preload_dlls()，
+    让 onnxruntime-gpu 无需手配系统环境变量即可找到 cublasLt64_12.dll / cudnn64_9.dll。
+    """
+    try:
+        import onnxruntime as ort
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
+        sp = os.path.dirname(os.path.dirname(ort.__file__))
+        nv_root = os.path.join(sp, "nvidia")
+        if os.path.isdir(nv_root) and hasattr(os, "add_dll_directory"):
+            for sub in os.listdir(nv_root):
+                bdir = os.path.join(nv_root, sub, "bin")
+                if os.path.isdir(bdir):
+                    try:
+                        os.add_dll_directory(bdir)
+                    except Exception:
+                        pass
+                    if bdir not in os.environ.get("PATH", ""):
+                        os.environ["PATH"] = bdir + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
+
+def _rapidocr_active_provider(engine) -> str:
+    """探测 RapidOCR 内部检测器真实加载到的 ExecutionProvider（防止 CUDA 静默降级 CPU 却误报 CUDA）。"""
+    for attr in ("text_detector", "text_det", "text_rec", "text_recognizer"):
+        sub = getattr(engine, attr, None)
+        infer = getattr(sub, "infer", None) if sub is not None else None
+        sess = getattr(infer, "session", None) if infer is not None else None
+        if sess is not None and hasattr(sess, "get_providers"):
+            try:
+                provs = list(sess.get_providers() or [])
+                if "CUDAExecutionProvider" in provs:
+                    return "cuda"
+                if "DmlExecutionProvider" in provs:
+                    return "dml"
+            except Exception:
+                pass
+    return "cpu"
+
+
+def _get_ocr_engine(prefer_gpu: bool = False):
+    """获取 RapidOCR 单例；支持按开关自动选择 CUDA / DirectML / CPU 多线程，无显卡优雅降级不报错。"""
+    global _OCR_ENGINE_SINGLETON, _OCR_ENGINE_DEVICE, _OCR_ENGINE_PREFER_GPU
+    if not HAS_RAPIDOCR:
+        return None
+    with _OCR_LOCK:
+        if _OCR_ENGINE_SINGLETON is not None and _OCR_ENGINE_PREFER_GPU == bool(prefer_gpu):
+            return _OCR_ENGINE_SINGLETON
+
+        if prefer_gpu:
+            _preload_nvidia_cuda_dlls()
+
+        providers: List[str] = []
+        try:
+            import onnxruntime as ort
+            providers = list(ort.get_available_providers() or [])
+        except Exception:
+            providers = []
+
+        threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+        engine = None
+        dev = "cpu"
+        if prefer_gpu and "CUDAExecutionProvider" in providers:
+            try:
+                # 必须同时传 det_model_path=None / rec_model_path=None 绕开 rapidocr_onnxruntime KeyError('model_path') Bug
+                engine = RapidOCR(
+                    use_angle_cls=False,
+                    det_use_cuda=True,
+                    det_model_path=None,
+                    rec_use_cuda=True,
+                    rec_model_path=None,
+                    cls_use_cuda=False,
+                    cls_model_path=None,
+                )
+                dev = _rapidocr_active_provider(engine)
+            except Exception:
+                engine = None
+        if engine is None and prefer_gpu and "DmlExecutionProvider" in providers:
+            try:
+                engine = RapidOCR(
+                    use_angle_cls=False,
+                    det_use_dml=True,
+                    det_model_path=None,
+                    rec_use_dml=True,
+                    rec_model_path=None,
+                )
+                dev = _rapidocr_active_provider(engine)
+            except Exception:
+                engine = None
+        if engine is None:
+            try:
+                engine = RapidOCR(use_angle_cls=False, intra_op_num_threads=threads)
+            except Exception:
+                engine = RapidOCR(use_angle_cls=False)
+            dev = "cpu"
+
+        _OCR_ENGINE_SINGLETON = engine
+        _OCR_ENGINE_DEVICE = dev
+        _OCR_ENGINE_PREFER_GPU = bool(prefer_gpu)
+        return _OCR_ENGINE_SINGLETON
+
+
 from screen_guard import WhitelistScreenGuard, WindowInfo
 
 
 user32 = ctypes.windll.user32
+try:
+    # 保证多屏与高分屏 (125%/150%) 下的窗口坐标与显示器工作区 100% 物理像素对齐
+    user32.SetProcessDPIAware()
+except Exception:
+    pass
 
 # Win32 鼠标/键盘常量
 MOUSEEVENTF_MOVE = 0x0001
@@ -86,11 +283,12 @@ for _i in range(10):
     VK_MAP[str(_i)] = 0x30 + _i
 
 
-# 高风险关键词（无论什么动作，只要涉及就自动升级到 L3 强制确认）
+# 高风险关键词（仅针对不可逆/资金/外发/系统破坏类操作，自动升级到 L3 永久强制确认；
+# 关闭普通软件窗口、按回车等日常可逆操作不再一刀切归入 L3）
 L3_DANGER_KEYWORDS = (
-    "发送", "发给", "send", "提交", "删除", "删掉", "清空", "格式化",
-    "支付", "付款", "转账", "下单", "购买", "关闭", "退出", "关机", "重启",
-    "alt+f4", "del", "delete", "rm ", "remove",
+    "发送", "发给", "send", "提交订单", "删除", "删掉", "清空", "格式化", "卸载",
+    "支付", "付款", "转账", "下单", "购买", "关机", "重启", "注销", "退出登录",
+    "delete", "rm ", "remove",
 )
 
 
@@ -196,21 +394,122 @@ def _type_unicode_text(text: str):
         time.sleep(0.008)
 
 
+class _COMGUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_str(cls, s: str) -> "_COMGUID":
+        g = cls()
+        ctypes.memmove(ctypes.byref(g), uuid.UUID(s).bytes_le, 16)
+        return g
+
+
+_CLSID_MMDEVICE_ENUM = _COMGUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+_IID_IMMDEVICE_ENUM = _COMGUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+_IID_IAUDIO_ENDPOINT_VOL = _COMGUID.from_str("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+
+
+def _set_volume_core_audio(pct: int) -> bool:
+    """直调 Windows Core Audio COM (IAudioEndpointVolume::SetMasterVolumeLevelScalar)：
+    精确到 1%（支持 1%/3%/5% 等任意奇数百分比），耗时 <15ms，零第三方依赖！
+    """
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_COMGUID), ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(_COMGUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    hr_init = ole32.CoInitializeEx(None, 0x2)
+    enum_ptr = ctypes.c_void_p()
+    try:
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(_CLSID_MMDEVICE_ENUM), None, 23,
+            ctypes.byref(_IID_IMMDEVICE_ENUM), ctypes.byref(enum_ptr),
+        )
+        if hr != 0 or not enum_ptr.value:
+            return False
+        try:
+            vtbl_enum = ctypes.cast(ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            fn_get_def = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(vtbl_enum[4])
+            dev_ptr = ctypes.c_void_p()
+            if fn_get_def(enum_ptr, 0, 1, ctypes.byref(dev_ptr)) != 0 or not dev_ptr.value:
+                return False
+            try:
+                vtbl_dev = ctypes.cast(ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                fn_act = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_COMGUID), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(vtbl_dev[3])
+                vol_ptr = ctypes.c_void_p()
+                if fn_act(dev_ptr, ctypes.byref(_IID_IAUDIO_ENDPOINT_VOL), 23, None, ctypes.byref(vol_ptr)) != 0 or not vol_ptr.value:
+                    return False
+                try:
+                    vtbl_vol = ctypes.cast(ctypes.cast(vol_ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    fn_set = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p)(vtbl_vol[7])
+                    fn_mute = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p)(vtbl_vol[14])
+                    if pct > 0:
+                        fn_mute(vol_ptr, 0, None)
+                    return fn_set(vol_ptr, float(pct) / 100.0, None) == 0
+                finally:
+                    ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl_vol[2])(vol_ptr)
+            finally:
+                ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl_dev[2])(dev_ptr)
+        finally:
+            ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl_enum[2])(enum_ptr)
+    except Exception:
+        return False
+    finally:
+        if hr_init in (0, 1):
+            ole32.CoUninitialize()
+
+
+def _set_exact_volume_percent(pct: int):
+    """精准设置 Windows 主音量到 0%~100%（优先 Core Audio 1% 精确直设，失败则自动回退按键模拟）。"""
+    p = max(0, min(100, int(pct)))
+    if _set_volume_core_audio(p):
+        return
+    vk_down = VK_MAP["vol_down"]
+    vk_up = VK_MAP["vol_up"]
+    for _ in range(52):
+        user32.keybd_event(vk_down, 0, 0, 0)
+        user32.keybd_event(vk_down, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.03)
+    for _ in range(round(p / 2.0)):
+        user32.keybd_event(vk_up, 0, 0, 0)
+        user32.keybd_event(vk_up, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.004)
+
+
 def classify_action_risk(action: ControlAction) -> str:
-    """自动判定三级安全风险等级 L1 / L2 / L3。"""
+    """智能判定三级安全风险等级 L1 / L2 / L3：
+    - L1（低风险，直接执行）：打开/切换软件、打开网页、窗口排布/移动、调音量、滚屏、等待
+    - L2（中风险，勾选放行 L2 即自动执行）：点击普通按钮、输入文字、常规快捷键(含 Win/Enter)、关闭普通软件窗口
+    - L3（高风险，永远强制弹窗确认）：发送消息/邮件、删除/清空/格式化/卸载、支付/转账/下单、关机/重启/注销
+    """
     blob = f"{action.kind} {action.summary} {json.dumps(action.params, ensure_ascii=False)}".lower()
     if any(k in blob for k in L3_DANGER_KEYWORDS):
         return "L3"
-    if action.kind in ("open_app", "open_url", "media", "scroll", "focus_window", "focus_or_launch"):
+    if action.kind in (
+        "open_app", "launch_app", "open_url", "media", "set_volume", "scroll", "focus_window",
+        "focus_or_launch", "move_window_monitor", "arrange_window", "wait",
+    ):
+        # 关闭普通软件窗口属于 L2（若文档未保存软件本身也会提示保存，不会静默丢数据）
+        if action.kind == "arrange_window" and action.params.get("layout") == "close":
+            return "L2"
         return "L1"
     if action.kind == "hotkey":
         hk = "+".join(action.params.get("keys", [])).lower()
-        if any(d in hk for d in ("f4", "del", "enter")):
+        # 仅删除键 (del/delete) 归为 L3；Alt+F4/Enter/Win 等日常操作归为 L2
+        if "del" in hk.split("+") or "delete" in hk.split("+"):
             return "L3"
         return "L2"
-    if action.kind in ("click_uia", "click_xy", "type_text"):
+    if action.kind in ("click_uia", "click_xy", "click", "double_click", "right_click", "type_text", "gui_visual_act"):
         return "L2"
-    return "L3"
+    return "L2"
 
 
 # 常见安全桌面应用速开表（优先内置启动命令/网页；其他任意软件走三层智能窗口切前台+开始菜单自动发现）
@@ -243,6 +542,7 @@ APP_KEYWORD_MAP: Dict[str, List[str]] = {
     "vs code": ["code", "visual studio code"],
     "代码": ["code", "visual studio code"],
     "网易云": ["cloudmusic", "网易云音乐"],
+    "网易音乐": ["cloudmusic", "网易云音乐"],
     "网易云音乐": ["cloudmusic", "网易云音乐"],
     "qq音乐": ["qqmusic", "qq音乐"],
     "steam": ["steam", "steamwebhelper"],
@@ -256,7 +556,233 @@ APP_KEYWORD_MAP: Dict[str, List[str]] = {
 
 SW_RESTORE = 9
 SW_SHOW = 5
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
+SWP_NOZORDER = 0x0004
+SWP_SHOWWINDOW = 0x0040
 kernel32 = ctypes.windll.kernel32
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+@dataclass
+class MonitorInfo:
+    index: int
+    is_primary: bool
+    work: Tuple[int, int, int, int]  # (left, top, right, bottom)
+
+    @property
+    def width(self) -> int:
+        return self.work[2] - self.work[0]
+
+    @property
+    def height(self) -> int:
+        return self.work[3] - self.work[1]
+
+    @property
+    def center(self) -> Tuple[int, int]:
+        return ((self.work[0] + self.work[2]) // 2, (self.work[1] + self.work[3]) // 2)
+
+    @property
+    def orientation(self) -> str:
+        return "竖屏" if self.height > self.width else "横屏"
+
+
+def list_monitors() -> List[MonitorInfo]:
+    """枚举当前 Windows 所有显示器的真实工作区坐标（支持负坐标副屏与竖屏）。"""
+    mons: List[MonitorInfo] = []
+    MONENUMPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_bool, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+    )
+
+    def _cb(hmon, _hdc, _lprect, _lp):
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            mons.append(MonitorInfo(
+                index=len(mons),
+                is_primary=bool(mi.dwFlags & 1),
+                work=(int(mi.rcWork.left), int(mi.rcWork.top), int(mi.rcWork.right), int(mi.rcWork.bottom)),
+            ))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONENUMPROC(_cb), 0)
+    return mons
+
+
+def _pick_target_monitor(monitors: List[MonitorInfo], dest: str, cur_rect: Optional[Tuple[int, int, int, int]] = None) -> Optional[MonitorInfo]:
+    if not monitors:
+        return None
+    d = (dest or "").strip().lower()
+    prim = next((m for m in monitors if m.is_primary), monitors[0])
+    secs = [m for m in monitors if not m.is_primary]
+
+    if d in ("primary", "main", "主屏", "主显示器"):
+        return prim
+    if d in ("secondary", "sub", "副屏", "副显示器"):
+        return secs[0] if secs else prim
+    if d in ("portrait", "vertical", "竖屏"):
+        return next((m for m in monitors if m.height > m.width), secs[0] if secs else prim)
+    if d in ("landscape", "horizontal", "横屏"):
+        return next((m for m in monitors if m.width >= m.height), prim)
+    if d in ("left", "左屏", "左边屏幕"):
+        return min(monitors, key=lambda m: m.center[0])
+    if d in ("right", "右屏", "右边屏幕"):
+        return max(monitors, key=lambda m: m.center[0])
+    if d in ("top", "上屏"):
+        return min(monitors, key=lambda m: m.center[1])
+    if d in ("bottom", "下屏"):
+        return max(monitors, key=lambda m: m.center[1])
+    if d in ("other", "next", "另一块屏", "另一个屏幕") and len(monitors) > 1 and cur_rect:
+        cx = (cur_rect[0] + cur_rect[2]) // 2
+        cy = (cur_rect[1] + cur_rect[3]) // 2
+        cur_mon = min(monitors, key=lambda m: (m.center[0] - cx) ** 2 + (m.center[1] - cy) ** 2)
+        others = [m for m in monitors if m.index != cur_mon.index]
+        return others[0] if others else prim
+    return prim
+
+
+def _get_hwnd_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    rc = wintypes.RECT()
+    if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+    return (0, 0, 800, 600)
+
+
+def _normalize_snap_name(snap: str) -> str:
+    s = (snap or "").strip().lower()
+    if s in ("left_half", "left", "左", "左边", "左半边", "左半屏"):
+        return "left_half"
+    if s in ("right_half", "right", "右", "右边", "右半边", "右半屏"):
+        return "right_half"
+    if s in ("top_half", "top", "上", "上半边", "上半屏"):
+        return "top_half"
+    if s in ("bottom_half", "bottom", "下", "下半边", "下半屏"):
+        return "bottom_half"
+    if s in ("maximize", "max", "全屏", "最大化", "并最大化"):
+        return "maximize"
+    return ""
+
+
+def _move_hwnd_to_monitor(hwnd: int, dest: str, snap: str = "") -> Tuple[bool, str]:
+    """把指定窗口安全移动到目标显示器（兼容跨屏 DPI 变更双次落位 + 最大化/分屏吸附）。"""
+    mons = list_monitors()
+    if not mons:
+        return False, "未检测到显示器"
+    snap = _normalize_snap_name(snap)
+    was_max = bool(user32.IsZoomed(hwnd))
+    if user32.IsIconic(hwnd) or was_max:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.06)
+
+    cur_rc = _get_hwnd_rect(hwnd)
+    tgt = _pick_target_monitor(mons, dest, cur_rc)
+    if tgt is None:
+        return False, "未找到目标显示器"
+
+    wl, wt, wr, wb = tgt.work
+    mw, mh = tgt.width, tgt.height
+
+    if snap == "left_half":
+        nx, ny, nw, nh = wl, wt, mw // 2, mh
+        was_max = False
+    elif snap == "right_half":
+        nx, ny, nw, nh = wl + mw // 2, wt, mw - mw // 2, mh
+        was_max = False
+    elif snap == "top_half":
+        nx, ny, nw, nh = wl, wt, mw, mh // 2
+        was_max = False
+    elif snap == "bottom_half":
+        nx, ny, nw, nh = wl, wt + mh // 2, mw, mh - mh // 2
+        was_max = False
+    else:
+        cur_w = max(320, cur_rc[2] - cur_rc[0])
+        cur_h = max(240, cur_rc[3] - cur_rc[1])
+        # 竖屏大窗口移到横屏时自动钳位，绝不超出目标屏幕边界
+        nw = min(cur_w, int(mw * 0.88))
+        nh = min(cur_h, int(mh * 0.88))
+        nx = wl + max(0, (mw - nw) // 2)
+        ny = wt + max(0, (mh - nh) // 2)
+
+    # 双次 SetWindowPos：第 1 次跨屏触发目标屏 WM_DPICHANGED 缩放适应，
+    # 80ms 后第 2 次锁定最终精准半屏坐标，彻底防止微信等软件跨屏时弹回原尺寸！
+    user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW)
+    time.sleep(0.08)
+    user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW)
+    _bring_hwnd_to_front(hwnd)
+    if snap == "maximize" or was_max:
+        time.sleep(0.05)
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+    mon_lbl = "主屏" if tgt.is_primary else f"副屏({tgt.orientation})"
+    snap_cn = {
+        "left_half": "左半屏", "right_half": "右半屏",
+        "top_half": "上半屏", "bottom_half": "下半屏", "maximize": "并最大化",
+    }.get(snap, "")
+    return True, f"{mon_lbl}{snap_cn}"
+
+
+def _arrange_hwnd(hwnd: int, layout: str) -> Tuple[bool, str]:
+    """对窗口执行最大化/最小化/还原/左右上下分屏/居中。"""
+    lay = (layout or "").strip().lower()
+    if lay == "minimize":
+        user32.ShowWindow(hwnd, SW_MINIMIZE)
+        return True, "最小化"
+    if lay == "maximize":
+        _bring_hwnd_to_front(hwnd)
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        return True, "最大化"
+    if lay == "restore":
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        _bring_hwnd_to_front(hwnd)
+        return True, "还原窗口"
+    if lay == "close":
+        _bring_hwnd_to_front(hwnd)
+        time.sleep(0.05)
+        _press_hotkey(["alt", "f4"])
+        return True, "关闭窗口"
+
+    mons = list_monitors()
+    cur_rc = _get_hwnd_rect(hwnd)
+    cx = (cur_rc[0] + cur_rc[2]) // 2
+    cy = (cur_rc[1] + cur_rc[3]) // 2
+    cur_mon = min(mons, key=lambda m: (m.center[0] - cx) ** 2 + (m.center[1] - cy) ** 2) if mons else MonitorInfo(0, True, (0, 0, 1920, 1080))
+    if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.04)
+    wl, wt, wr, wb = cur_mon.work
+    mw, mh = cur_mon.width, cur_mon.height
+
+    if lay == "left_half":
+        user32.SetWindowPos(hwnd, 0, wl, wt, mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        _bring_hwnd_to_front(hwnd)
+        return True, "放到了左半屏"
+    if lay == "right_half":
+        user32.SetWindowPos(hwnd, 0, wl + mw // 2, wt, mw - mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        _bring_hwnd_to_front(hwnd)
+        return True, "放到了右半屏"
+    if lay == "top_half":
+        user32.SetWindowPos(hwnd, 0, wl, wt, mw, mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)
+        _bring_hwnd_to_front(hwnd)
+        return True, "放到了上半屏"
+    if lay == "bottom_half":
+        user32.SetWindowPos(hwnd, 0, wl, wt + mh // 2, mw, mh - mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)
+        _bring_hwnd_to_front(hwnd)
+        return True, "放到了下半屏"
+    if lay == "center":
+        nw = min(max(420, cur_rc[2] - cur_rc[0]), int(mw * 0.8))
+        nh = min(max(320, cur_rc[3] - cur_rc[1]), int(mh * 0.8))
+        user32.SetWindowPos(hwnd, 0, wl + (mw - nw) // 2, wt + (mh - nh) // 2, nw, nh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        _bring_hwnd_to_front(hwnd)
+        return True, "居中显示"
+    return False, f"不支持的布局 {layout}"
 
 
 def _expand_app_keywords(target: str) -> List[str]:
@@ -401,19 +927,323 @@ def _find_registry_app_path(keywords: List[str]) -> str:
     return ""
 
 
+def _fix_asr_pc_homophones(text: str) -> str:
+    """纠正中文语音识别常见同音错字与停顿断句粘连（例如：复评->副屏，主频->主屏，右半频->右半屏）。"""
+    s = (text or "").strip()
+    repls = (
+        ("复评", "副屏"), ("副平", "副屏"), ("负屏", "副屏"), ("付屏", "副屏"), ("富屏", "副屏"), ("腹屏", "副屏"),
+        ("主频", "主屏"), ("主平", "主屏"), ("煮屏", "主屏"), ("柱屏", "主屏"),
+        ("半频", "半屏"), ("半平", "半屏"), ("全频", "全屏"),
+        ("分频", "分屏"), ("树屏", "竖屏"), ("数屏", "竖屏"), ("衡屏", "横屏"),
+        ("网易音乐", "网易云音乐"), ("网易与音乐", "网易云音乐"), ("网易营运业", "网易云音乐"), ("网易运营业", "网易云音乐"),
+        ("窝的纹道", "Word文档"), ("窝的文档", "Word文档"), ("我的纹道", "Word文档"),
+        ("卧的文档", "Word文档"), ("卧的纹道", "Word文档"), ("我的文档", "Word文档"),
+        ("握的文道", "Word文档"), ("握的文档", "Word文档"), ("握得文道", "Word文档"),
+        ("第一个味的", "第一个Word文档"), ("味的文档", "Word文档"),
+        ("文件讲", "文件夹"), ("文件加", "文件夹"), ("我的云文指", "我的云文档"),
+        ("扣扣", "QQ"),
+    )
+    for bad, good in repls:
+        s = s.replace(bad, good)
+    # 语音连说时常在动词后换气导致“打开QQ 打开，网易云音乐”或重复“把电脑的音量，音量调到10%”，自动粘回
+    s = re.sub(r"(打开|启动|切到|切换到|关闭|关掉|点击|搜索|把)\s*[，,、。]\s*", r"\1", s)
+    s = re.sub(r"(音量|声音|亮度)\s*[，,、。]\s*\1", r"\1", s)
+    return s
+
+
+def _split_multi_command_clauses(raw: str) -> List[str]:
+    """将车机式“一句话连说多个指令”拆成有序子句列表。
+
+    支持：
+      - “打开QQ，打开网易云音乐” / “打开QQ 打开，网易音乐”
+      - “打开微信和QQ，再把音量调大一点”
+      - “把微信移到主屏右半边，把浏览器放左半边，顺便调大音量”
+    """
+    s = _fix_asr_pc_homophones(raw)
+    if not s:
+        return []
+
+    # 1) 在明确连接词和连贯动词前插入统一分隔符
+    s = re.sub(r"\s*(?:然后再?|顺便|并且|同时|接着|另外|还有)\s*", "｜", s)
+    s = re.sub(r"[，,。；;！!]+", "｜", s)
+    # 处理中间没标点但连续出现动词的情况：
+    # 1) 有空格分隔：例如 “打开QQ 打开网易云音乐” -> “打开QQ｜打开网易云音乐”
+    s = re.sub(r"(?<=[^\s｜])\s+(?=(?:帮我|请|再)?(?:打开|启动|切到|切换到|把|调大|调小|静音|暂停|继续|下一首|上一首|搜索|点击|关闭|关掉|随便放|放一首|放首|放歌|播放))", "｜", s)
+    # 2) 无空格无标点紧密连说：例如 “打开WPS把电脑音量调到10%” / “打开网易云随便放首歌”
+    #    排除前面紧跟礼貌前缀或动词（帮我/请/给我/麻烦/我要/想/点击/点开/音量/声音/再/并/先/后）的情况，防止误切单句！
+    s = re.sub(
+        r"(?<=[^\s｜])(?<!帮我)(?<!给我)(?<!麻烦)(?<!我要)(?<!点击)(?<!点开)(?<!音量)(?<!声音)(?<!随便)(?<![请想先再并就把将去要和跟与也都全])"
+        r"(?=(?:把|将|打开|启动|关闭|关掉|调大|调小|调高|调低|静音|切换到|切到|下一首|上一首|随便放|放一首|放首歌|放歌|播首歌|播放))",
+        "｜",
+        s,
+    )
+    s = re.sub(r"(?<=.)(?=(?:再打开|再启动|再把|并打开|并把|再去|再关))", "｜", s)
+
+    raw_clauses = [c.strip(" ｜，,。！!？?再并先") for c in s.split("｜") if c.strip(" ｜，,。！!？?")]
+    expanded: List[str] = []
+    for cl in raw_clauses:
+        # 2) 展开 “打开 A 和 B” / “打开 A 跟 B” / “打开 A 与 B”
+        m_and = re.match(r"^(?:帮我|请)?(打开|启动|切到|切换到)\s*([^和跟与、]+(?:[和跟与、][^和跟与、]+)+)$", cl)
+        if m_and:
+            verb = m_and.group(1)
+            objs = [x.strip() for x in re.split(r"[和跟与、]+", m_and.group(2)) if x.strip()]
+            if 2 <= len(objs) <= 5:
+                for obj in objs:
+                    expanded.append(f"{verb}{obj}")
+                continue
+        expanded.append(cl)
+    return expanded
+
+
+def parse_multi_computer_commands(text: str) -> Tuple[List[ControlAction], bool]:
+    """车机级多指令快轨解析器。
+    返回 (actions, all_matched)：
+      - 若只有 1 句且命中：返回 ([act], True)
+      - 若拆出多句且每一句都命中：返回 ([act1, act2, ...], True)，0ms 连续执行！
+      - 若拆出多句但存在复杂未命中子句：返回 (partial, False)，让调用方转交 Agent LLM 统一规划，绝不漏做后半句！
+    """
+    clauses = _split_multi_command_clauses(text)
+    if not clauses:
+        return [], False
+    if len(clauses) == 1:
+        a = parse_natural_computer_command(clauses[0])
+        return ([a], True) if a is not None else ([], False)
+
+    actions: List[ControlAction] = []
+    missed = 0
+    for cl in clauses:
+        if len(cl) <= 1:
+            continue
+        a = parse_natural_computer_command(cl)
+        if a is not None:
+            actions.append(a)
+        else:
+            missed += 1
+    return actions, (len(actions) > 0 and missed == 0)
+
+
+def looks_like_computer_intent(text: str) -> bool:
+    """判断是否可能是电脑操作意图（用于决定是否触发 LLM 多步 Agent 规划器）。"""
+    s = _fix_asr_pc_homophones(text)
+    if not s or len(s) < 3:
+        return False
+    pc_verbs = (
+        "移动", "挪到", "移到", "放到", "拖到", "放回", "甩到", "切到", "切换",
+        "回到", "返回", "退回", "新建", "保存", "撤销", "撤回", "重做", "打印",
+        "最大化", "最小化", "全屏", "分屏", "左半", "右半", "上半", "下半", "居中",
+        "打开", "点开", "启动", "关闭", "关掉", "点击", "点一下", "输入", "搜索", "搜一下",
+        "复制", "粘贴", "截图", "刷新", "整理窗口", "排布", "音量", "静音", "切歌",
+    )
+    pc_nouns = (
+        "主屏", "副屏", "竖屏", "横屏", "左屏", "右屏", "另一个屏", "另一块屏", "屏幕",
+        "窗口", "桌面", "首页", "主页", "标签", "任务栏", "菜单", "左上角", "右上角", "按钮",
+        "文档", "表格", "微信", "浏览器", "网页", "wps", "b站", "bilibili", "steam", "vscode", "代码", "文件", "音量",
+    )
+    sl = s.lower()
+    has_v = any(v in sl for v in pc_verbs)
+    has_n = any(n in sl for n in pc_nouns)
+    return has_v and (has_n or len(s) <= 18)
+
+
+_IN_APP_UI_CUES = (
+    "文档", "文件", "表格", "幻灯片", "ppt", "word", "excel", "pdf", "docx", "xlsx",
+    "窝的", "纹道", "视频", "消息", "聊天", "链接", "页面", "菜单", "云盘", "新建",
+    "最近", "收藏", "歌单", "评论", "按钮", "选项", "搜索框", "输入框",
+    "左边", "右边", "上面", "下面", "这个", "那个", "里面",
+)
+
+
+def _is_in_app_ui_target(target: str) -> bool:
+    """判断『打开 XXX』里的 XXX 是应用内界面元素（如『第一个Word文档』『左边云盘』）还是独立桌面软件。"""
+    t = (target or "").strip().lower()
+    if not t:
+        return False
+    if re.search(r"第[一二两三四五六七八九十0-9]+[个条份篇页行]", t):
+        return True
+    if any(k in t for k in _IN_APP_UI_CUES):
+        # 排除明确独立软件名如“文件资源管理器”
+        if "资源管理器" not in t:
+            return True
+    return False
+
+
+def _render_som_and_grid_jpeg(pil_img, win_rect: Tuple[int, int, int, int], marks: List[UIAControlNode]) -> bytes:
+    """在整页截图上叠加不遮挡文字的 Set-of-Mark 边框+左上角标号，以及边缘 0..1000 标尺刻度。"""
+    from PIL import ImageDraw
+    img = pil_img.copy()
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+
+    # 1) 仅在四周边框画清晰的 0..1000 标尺刻度（不画满屏红线干扰视线）
+    for v in (100, 200, 300, 400, 500, 600, 700, 800, 900):
+        px = int(w * v / 1000.0)
+        py = int(h * v / 1000.0)
+        draw.line([(px, 0), (px, 12)], fill=(220, 38, 38), width=2)
+        draw.line([(0, py), (12, py)], fill=(220, 38, 38), width=2)
+        if v % 200 == 0:
+            draw.rectangle([(px + 2, 0), (px + 28, 13)], fill=(15, 23, 42))
+            draw.text((px + 4, 1), str(v), fill=(254, 240, 138))
+            draw.rectangle([(0, py + 2), (26, py + 15)], fill=(15, 23, 42))
+            draw.text((2, py + 3), str(v), fill=(254, 240, 138))
+
+    # 2) 为元素画细边框 + 左上外侧小红标 [N]（绝不盖住文字本身！）
+    wl, wt, wr, wb = win_rect
+    rw = max(1, wr - wl)
+    rh = max(1, wb - wt)
+    for n in marks[:48]:
+        x1, y1, x2, y2 = n.rect
+        ix1 = max(0, min(w - 2, int((x1 - wl) * w / rw)))
+        iy1 = max(0, min(h - 2, int((y1 - wt) * h / rh)))
+        ix2 = max(ix1 + 4, min(w - 1, int((x2 - wl) * w / rw)))
+        iy2 = max(iy1 + 4, min(h - 1, int((y2 - wt) * h / rh)))
+        draw.rectangle([(ix1, iy1), (ix2, iy2)], outline=(239, 68, 68), width=1)
+        tag = str(n.idx)
+        bw = 10 + 6 * len(tag)
+        bx = max(0, ix1 - bw if ix1 >= bw + 2 else ix1)
+        by = max(0, iy1 - 12 if iy1 >= 14 else iy1)
+        draw.rectangle([(bx, by), (bx + bw, by + 13)], fill=(220, 38, 38))
+        draw.text((bx + 3, by + 1), tag, fill=(255, 255, 255))
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
+
+
+def _image_diff_pct(img_a, img_b) -> float:
+    """计算两张截图的像素差异百分比 (0.0~100.0)，用于客观验证每步点击是否真的改变了画面！"""
+    if img_a is None or img_b is None:
+        return 0.0
+    try:
+        import numpy as _np
+        a = _np.asarray(img_a.resize((320, 180)), dtype=_np.float32)
+        b = _np.asarray(img_b.resize((320, 180)), dtype=_np.float32)
+        changed = (_np.abs(a - b).mean(axis=2) > 12.0).mean() * 100.0
+        return round(float(changed), 2)
+    except Exception:
+        return 0.0
+
+
 def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
-    """将自然中文语音/文字指令解析为结构化控电脑动作（Track 1 快速规划）。"""
-    raw = (text or "").strip()
+    """将自然中文语音/文字指令解析为结构化控电脑动作（Stage A: 0ms 本地快轨）。"""
+    raw = _fix_asr_pc_homophones(text)
     if not raw:
         return None
 
-    # 1) 媒体与音量控制 (L1)
-    if any(k in raw for k in ("调大音量", "声音大一点", "音量加", "大声一点")):
+    # 0) 多屏移动窗口 (L1)：支持“把微信从副屏移动到主屏”“把微信放主屏右半边”“把当前窗口挪到副屏”
+    m_move = re.search(
+        r"(?:帮我|请)?(?:把)?\s*([^，,。！!？?]{0,16}?)\s*(?:从(?:主屏|副屏|竖屏|横屏|左屏|右屏|这个屏|当前屏))?"
+        r"(?:移动|移|挪|放|拖|换|甩)(?:动)?(?:到)?\s*(主屏|副屏|竖屏|横屏|左屏|右屏|另一块屏|另一个屏|左边屏幕|右边屏幕)(?:的)?(左半边|左半屏|左边|右半边|右半屏|右边|上半边|下半边|并最大化|最大化)?",
+        raw,
+    )
+    if m_move:
+        tgt_app = (m_move.group(1) or "").strip(" 把请帮我给我窗口")
+        dest_cn = m_move.group(2)
+        snap_cn = (m_move.group(3) or "").strip()
+        dest_map = {
+            "主屏": "primary", "副屏": "secondary", "竖屏": "portrait", "横屏": "landscape",
+            "左屏": "left", "左边屏幕": "left", "右屏": "right", "右边屏幕": "right",
+            "另一块屏": "other", "另一个屏": "other",
+        }
+        snap_map = {
+            "左半边": "left_half", "左半屏": "left_half", "左边": "left_half",
+            "右半边": "right_half", "右半屏": "right_half", "右边": "right_half",
+            "上半边": "top_half", "下半边": "bottom_half",
+            "最大化": "maximize", "并最大化": "maximize",
+        }
+        if tgt_app in ("当前", "这个", "它", ""):
+            tgt_app = ""
+        dest = dest_map.get(dest_cn, "primary")
+        snap = snap_map.get(snap_cn, "")
+        label_app = f"「{tgt_app}」" if tgt_app else "当前窗口"
+        return ControlAction(
+            "move_window_monitor",
+            f"将{label_app}移动到{dest_cn}{snap_cn}",
+            {"target": tgt_app, "destination": dest, "snap": snap},
+            risk_level="L1",
+        )
+
+    # 0.5) 窗口布局管理 (L1)：最大化 / 最小化 / 左右上下分屏 / 居中
+    m_arr = re.search(
+        r"(?:帮我|请)?(?:把)?\s*([^，,。！!？?]{0,14}?)\s*(最大化|最小化|还原窗口|放左边|放左半屏|放左半边|左半屏|左半边|放右边|放右半屏|放右半边|右半屏|右半边|放上半屏|放上半边|放下半屏|放下半边|居中显示)",
+        raw,
+    )
+    if m_arr and "最小化所有" not in raw:
+        tgt_app = (m_arr.group(1) or "").strip(" 把请帮我给我窗口的")
+        lay_cn = m_arr.group(2)
+        lay_map = {
+            "最大化": "maximize", "最小化": "minimize", "还原窗口": "restore",
+            "放左边": "left_half", "放左半屏": "left_half", "放左半边": "left_half", "左半屏": "left_half", "左半边": "left_half",
+            "放右边": "right_half", "放右半屏": "right_half", "放右半边": "right_half", "右半屏": "right_half", "右半边": "right_half",
+            "放上半屏": "top_half", "放上半边": "top_half", "放下半屏": "bottom_half", "放下半边": "bottom_half",
+            "居中显示": "center",
+        }
+        if tgt_app in ("当前", "这个", "它", ""):
+            tgt_app = ""
+        lay = lay_map.get(lay_cn, "")
+        if lay:
+            label_app = f"「{tgt_app}」" if tgt_app else "当前窗口"
+            return ControlAction("arrange_window", f"将{label_app}{lay_cn}", {"target": tgt_app, "layout": lay}, risk_level="L1")
+
+    # 0.6) 关闭 / 关掉指定软件窗口 (L2)
+    m_close = (
+        re.search(r"^(?:帮我|请|给我)?(?:关闭|关掉)(?:一下)?\s*([^，,。！!？?]{1,20})$", raw)
+        or re.search(r"^(?:帮我|请)?把\s*([^，,。！!？?]{1,20})\s*(?:关闭|关掉)$", raw)
+    )
+    if m_close and "电脑" not in raw and "声音" not in raw and "屏幕" not in raw:
+        tgt_c = (m_close.group(1) or "").strip(" 窗口软件的")
+        if tgt_c and tgt_c not in ("灯", "空调", "电视", "窗帘", "门"):
+            return ControlAction("arrange_window", f"关闭「{tgt_c}」窗口", {"target": tgt_c, "layout": "close"}, risk_level="L2")
+
+    # 1) 精确百分比音量 & 媒体控制 (L1)
+    if any(k in raw for k in ("音量调到最大", "音量最大", "声音调到最大", "最大音量", "音量拉满")):
+        return ControlAction("set_volume", "将音量调到 100%", {"percent": 100}, risk_level="L1")
+    if any(k in raw for k in ("音量调到最小", "音量最小", "声音调到最小", "音量归零")):
+        return ControlAction("set_volume", "将音量调到 0%", {"percent": 0}, risk_level="L1")
+    m_vol = re.search(
+        r"(?:音量|声音)(?:调到|调至|设为|设置成|设置为|改到|开到)?\s*(?:百分之)?\s*([0-9]{1,3}|[一二两三四五六七八九十百]{1,4})\s*%?",
+        raw,
+    )
+    if m_vol:
+        v_raw = m_vol.group(1)
+        pct = None
+        if v_raw.isdigit():
+            pct = int(v_raw)
+        else:
+            cn_d = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+            if v_raw in ("一百", "百"):
+                pct = 100
+            elif v_raw == "十":
+                pct = 10
+            elif "十" in v_raw:
+                p1, p2 = v_raw.split("十", 1)
+                pct = (cn_d.get(p1, 1) if p1 else 1) * 10 + (cn_d.get(p2, 0) if p2 else 0)
+            elif len(v_raw) == 1 and v_raw in cn_d:
+                pct = cn_d[v_raw]
+        if pct is not None and 0 <= pct <= 100:
+            return ControlAction("set_volume", f"将音量调到 {pct}%", {"percent": pct}, risk_level="L1")
+
+    if any(k in raw for k in ("调大音量", "音量调大", "声音大一点", "声音调大", "音量大", "音量加", "大声一点")):
         return ControlAction("media", "调高系统音量", {"key": "vol_up", "repeat": 4}, risk_level="L1")
-    if any(k in raw for k in ("调小音量", "声音小一点", "音量减", "小声一点")):
+    if any(k in raw for k in ("调小音量", "音量调小", "声音小一点", "声音调小", "音量小", "音量减", "小声一点")):
         return ControlAction("media", "调低系统音量", {"key": "vol_down", "repeat": 4}, risk_level="L1")
     if any(k in raw for k in ("静音", "闭麦", "关掉电脑声音")):
         return ControlAction("media", "切换系统静音", {"key": "vol_mute", "repeat": 1}, risk_level="L1")
+    if any(k in raw for k in ("随便放", "放首歌", "放一首歌", "放歌", "播首歌", "播一首歌", "放点音乐", "来首歌")):
+        return ControlAction(
+            "gui_visual_act",
+            "在当前音乐软件中点击播放一首歌",
+            {"instruction": "在当前音乐软件界面中点击播放按钮或推荐歌单/每日推荐开始播放一首歌"},
+            risk_level="L2",
+            track="视觉闭环Agent",
+        )
+    if any(k in raw for k in ("回到首页", "返回首页", "回到主页", "返回主页", "回首页", "回主页")):
+        return ControlAction(
+            "gui_visual_act",
+            "回到当前软件首页",
+            {"instruction": raw},
+            risk_level="L2",
+            track="视觉闭环Agent",
+        )
     if any(k in raw for k in ("暂停音乐", "播放音乐", "暂停视频", "继续播放", "播放暂停")):
         return ControlAction("media", "播放 / 暂停媒体", {"key": "media_play_pause", "repeat": 1}, risk_level="L1")
     if any(k in raw for k in ("下一首", "切歌")):
@@ -427,24 +1257,42 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
     if any(k in raw for k in ("往上翻", "向上滚动", "往上滚", "上一页")):
         return ControlAction("scroll", "向上滚动页面", {"delta": 5}, risk_level="L1")
 
-    # 3) 打开 / 切换到任意应用或网址 (L1)
-    # 兼容“打开微信”、“帮我打开一下微信”、“切换到微信”、“把微信切到前台”
+    # 3) 打开 / 切换到应用、网址或应用内界面元素 (L1 / L2)
+    # 兼容“打开微信”、“打开QQ不用登录”、“打开第一个Word文档”、“点开左边的云盘”
     m_open = (
-        re.search(r"(?:帮我|请|给我)?(?:打开|启动|切到|切换到|呼出|唤出)(?:一下)?\s*([^，,。！!？?]{1,24})", raw)
-        or re.search(r"把\s*([^，,。！!？?]{1,20})\s*(?:打开|切到前台|放到前台|显示出来)", raw)
+        re.search(r"(?:帮我|请|给我)?(?:打开|点开|启动|切到|切换到|呼出|唤出)(?:一下)?\s*([^，,。！!？?]{1,28})", raw)
+        or re.search(r"把\s*([^，,。！!？?]{1,20})\s*(?:也)?(?:打开|点开|切到前台|放到前台|显示出来)", raw)
     )
     if m_open:
-        target = m_open.group(1).strip(" ，,。！!？?的")
+        target = m_open.group(1).strip(" ，,。！!？?的也")
+        # 清洗尾部口语限定词（如“打开QQ不用登录” -> target="QQ"，防止误吞成软件名）
+        target = re.sub(r"(?:不用登录|不需要登录|别登录|先别登录|就行|就好了|即可|吧)$", "", target).strip(" ，,。的")
         tl = target.lower()
+        # 若目标串中混杂了后续复合动作词（如“网易云随便放首歌”），不强行当单个软件名吞掉后半句
+        if any(bad in tl for bad in ("放歌", "放首歌", "播放", "随便", "点击", "输入", "搜索")):
+            return None
         if target and target not in ("灯", "空调", "电视", "窗帘", "门"):
+            # 先识别应用内元素（如“第一个Word文档”“今天第一个文件”“左边的云盘”），直通界面视觉+UIA Agent！
+            if _is_in_app_ui_target(target):
+                act = ControlAction(
+                    "gui_visual_act",
+                    f"在当前软件中「{raw}」",
+                    {"instruction": raw},
+                    risk_level="L2",
+                    track="SoM视觉+UIA",
+                )
+                act.risk_level = classify_action_risk(act)
+                return act
             for alias, (label, cmd) in SAFE_APP_ALIASES.items():
                 if alias == tl or alias in tl:
                     if cmd[0].startswith("__url__:"):
                         return ControlAction("open_url", f"打开网页 {label}", {"url": cmd[0][8:]}, risk_level="L1")
                     return ControlAction("open_app", f"启动 {label}", {"cmd": cmd}, risk_level="L1")
-            if "." in tl and not tl.endswith("."):
+            if "." in tl and not tl.endswith(".") and not any(tl.endswith(ext) for ext in (".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".pdf", ".txt")):
                 url = tl if tl.startswith(("http://", "https://")) else f"https://{tl}"
                 return ControlAction("open_url", f"打开网址 {url}", {"url": url}, risk_level="L1")
+            if any(tl.endswith(ext) for ext in (".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".pdf", ".txt")):
+                return ControlAction("gui_visual_act", f"在当前软件中打开「{target}」", {"instruction": raw}, risk_level="L2", track="SoM视觉+UIA")
             return ControlAction("focus_or_launch", f"打开/切换到「{target}」", {"target": target}, risk_level="L1")
 
     # 4) 网页搜索 (L1)
@@ -502,14 +1350,149 @@ class DualTrackComputerController:
         self.get_cfg = get_cfg_fn or (lambda: {})
         self.confirm_fn = confirm_fn  # (ControlAction) -> bool，在主线程弹出安全确认窗
         self.log = on_log or (lambda _m: None)
+        self.on_keepalive: Optional[Callable[[], None]] = None
         self.enabled = False
         self.allow_l2_auto = False  # 默认 L2 也走确认，用户可手动放宽；L3 永远强制确认！
+        # ⚡ 两大提速开关：1) 说话瞬间后台预截屏+预热 OCR；2) 可选 GPU 加速 OCR & 本地视觉模型
+        self.speculative_prewarm = True
+        self.gpu_ocr_enabled = False
+        self.local_vlm_enabled = False
+        self.local_vlm_url = "http://127.0.0.1:11434/v1"
+        self.local_vlm_model = ""
+        self.visual_max_steps = 12
         self._skill_cache: Dict[str, Dict[str, Any]] = self._load_cache()
         self._shortcut_cache: Optional[List[Tuple[str, str]]] = None
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_inflight: Optional[threading.Thread] = None
+        self._prewarm_last_t: float = 0.0
+        self._prewarm_cache: Optional[Dict[str, Any]] = None
 
     def set_policy(self, enabled: bool, allow_l2_auto: bool = False):
         self.enabled = bool(enabled)
         self.allow_l2_auto = bool(allow_l2_auto)
+
+    def set_accel_policy(
+        self,
+        speculative_prewarm: Optional[bool] = None,
+        gpu_ocr_enabled: Optional[bool] = None,
+        local_vlm_enabled: Optional[bool] = None,
+        local_vlm_model: Optional[str] = None,
+        local_vlm_url: Optional[str] = None,
+        visual_max_steps: Optional[int] = None,
+    ):
+        if speculative_prewarm is not None:
+            self.speculative_prewarm = bool(speculative_prewarm)
+        if gpu_ocr_enabled is not None:
+            self.gpu_ocr_enabled = bool(gpu_ocr_enabled)
+        if local_vlm_enabled is not None:
+            self.local_vlm_enabled = bool(local_vlm_enabled)
+        if local_vlm_model is not None:
+            self.local_vlm_model = str(local_vlm_model or "").strip()
+        if local_vlm_url is not None and str(local_vlm_url).strip():
+            self.local_vlm_url = str(local_vlm_url).strip().rstrip("/")
+        if visual_max_steps is not None:
+            try:
+                self.visual_max_steps = max(4, min(25, int(visual_max_steps)))
+            except Exception:
+                pass
+
+    def prewarm_screen_cache(self, reason: str = "speech_start") -> bool:
+        """⚡ 提速引擎 1：用户在真正与机器人对话时，后台静默提前截屏 + 跑 RapidOCR 标号并缓存，
+        把 OCR 耗时隐藏在说话期间；同窗口 10 秒内不重复扫描，彻底杜绝后台 CPU 锯齿飙升！
+        """
+        if not self.enabled or not self.speculative_prewarm:
+            return False
+        now = time.time()
+        with self._prewarm_lock:
+            if self._prewarm_inflight is not None and self._prewarm_inflight.is_alive():
+                return False
+            if now - self._prewarm_last_t < 5.0:
+                return False
+            fg = self.guard.get_foreground_window()
+            if not fg or not fg.allowed:
+                return False
+            # 若 10 秒内已经预热过同一个未切换的窗口，直接复用，不再浪费 CPU/GPU 重复扫描！
+            prev = self._prewarm_cache
+            if (
+                prev is not None
+                and (now - float(prev.get("ts", 0.0))) < 10.0
+                and prev.get("hwnd") == fg.hwnd
+                and prev.get("title") == fg.title
+            ):
+                return False
+            self._prewarm_last_t = now
+
+            def _bg_prewarm(target_fg: WindowInfo):
+                t0 = time.time()
+                try:
+                    cap_rect = target_fg.rect
+                    if (cap_rect[2] - cap_rect[0]) < 320 or (cap_rect[3] - cap_rect[1]) < 240:
+                        mons = list_monitors()
+                        prim = next((m for m in mons if m.is_primary), mons[0] if mons else None)
+                        if prim:
+                            cap_rect = prim.work
+                    pil_full = self.guard.capture_window_pil(cap_rect, max_width=1280)
+                    if pil_full is None:
+                        return
+                    cap_win = WindowInfo(
+                        hwnd=target_fg.hwnd, title=target_fg.title, process_name=target_fg.process_name,
+                        pid=target_fg.pid, rect=cap_rect, is_foreground=True, allowed=True,
+                    )
+                    marks = self._build_prioritized_marks(pil_full, cap_win)
+                    som_jpg = _render_som_and_grid_jpeg(pil_full, cap_rect, marks[:48])
+                    b64 = base64.b64encode(som_jpg).decode("ascii")
+                    dt_ms = int((time.time() - t0) * 1000)
+                    with self._prewarm_lock:
+                        self._prewarm_cache = {
+                            "ts": time.time(),
+                            "hwnd": target_fg.hwnd,
+                            "title": target_fg.title,
+                            "cap_rect": cap_rect,
+                            "pil_full": pil_full,
+                            "marks": marks,
+                            "som_jpg": som_jpg,
+                            "b64": b64,
+                            "build_ms": dt_ms,
+                            "reason": reason,
+                        }
+                except Exception:
+                    pass
+
+            th = threading.Thread(target=_bg_prewarm, args=(fg,), daemon=True, name="lumo_prewarm_ocr")
+            self._prewarm_inflight = th
+            th.start()
+            return True
+
+    def _consume_prewarm_cache(
+        self, cur_fg: WindowInfo, cap_rect: Tuple[int, int, int, int]
+    ) -> Optional[Dict[str, Any]]:
+        """在视觉闭环第 1 步尝试命中说话期间预热的截屏+OCR 缓存；若正在预热中则短暂等它收尾避免重复扫。"""
+        if not self.speculative_prewarm:
+            return None
+        with self._prewarm_lock:
+            inflight = self._prewarm_inflight
+        if inflight is not None and inflight.is_alive():
+            inflight.join(timeout=2.4)
+
+        with self._prewarm_lock:
+            cache = self._prewarm_cache
+        if not cache:
+            return None
+        age = time.time() - float(cache.get("ts", 0.0))
+        if age > 8.5:
+            return None
+        if cache.get("hwnd") != cur_fg.hwnd or cache.get("title") != cur_fg.title or cache.get("cap_rect") != cap_rect:
+            return None
+        # 15ms 快速抓一张实时图核对页面是否变化（防止用户说话期间自己切了页面/滚了屏）
+        live_img = self.guard.capture_window_pil(cap_rect, max_width=1280)
+        if live_img is None:
+            return None
+        diff = _image_diff_pct(cache.get("pil_full"), live_img)
+        if diff >= 2.5:
+            return None
+        with self._prewarm_lock:
+            self._prewarm_cache = None  # 消费后清空，确保后续步骤走实时新图
+        return cache
 
     def _load_cache(self) -> Dict[str, Dict[str, Any]]:
         try:
@@ -590,59 +1573,6 @@ class DualTrackComputerController:
             pass
         return nodes
 
-    # ---------------- Track 2: 视觉 VLM 坐标兜底定位 ----------------
-    def _locate_via_vlm(self, target_name: str, win: WindowInfo, jpeg_bytes: bytes) -> Optional[Tuple[int, int]]:
-        cfg = self.get_cfg()
-        base_url = (cfg.get("ai_base_url") or "").strip().rstrip("/")
-        model = (cfg.get("ai_model") or "").strip()
-        api_key = (cfg.get("ai_api_key") or "").strip() or "ollama"
-        if not base_url or not model or not jpeg_bytes:
-            return None
-
-        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-        prompt = (
-            f"请在这张软件窗口截图中找到按钮或界面元素「{target_name}」的中心位置。"
-            "只输出 JSON，不要任何解释。坐标使用 0 到 1000 的归一化比例："
-            '{"found": true, "x": 500, "y": 500}；找不到则输出 {"found": false}。'
-        )
-        body = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    ],
-                }
-            ],
-            "max_tokens": 64,
-            "temperature": 0.0,
-        }
-        try:
-            resp = requests.post(
-                f"{base_url}/chat/completions",
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                json=body,
-                timeout=20,
-            )
-            if resp.status_code != 200:
-                return None
-            txt = resp.json()["choices"][0]["message"]["content"]
-            m = re.search(r"\{.*\}", txt, flags=re.S)
-            if not m:
-                return None
-            obj = json.loads(m.group(0))
-            if not obj.get("found"):
-                return None
-            nx = max(0.0, min(1000.0, float(obj["x"]))) / 1000.0
-            ny = max(0.0, min(1000.0, float(obj["y"]))) / 1000.0
-            l, t, r, b = win.rect
-            return (int(l + (r - l) * nx), int(t + (b - t) * ny))
-        except Exception as e:
-            self.log(f"[控电脑][VLM兜底] 视觉定位失败: {e}")
-            return None
-
     def _focus_or_launch(self, target: str) -> Tuple[bool, str, str]:
         """三层智能应用唤醒/启动：
         1) 已打开或最小化的顶层窗口 -> 立即恢复并切到前台；
@@ -665,35 +1595,62 @@ class DualTrackComputerController:
             _bring_hwnd_to_front(hwnd)
             return True, f"已把「{title[:20]}」切到前台", "Win32窗口切前台"
 
-        # Layer 2: 托盘常驻进程（例如微信/QQ 关到托盘时没有可见窗口，重调 exe 可立刻唤出主窗）
+        # Layer 2: 托盘常驻聊天/音乐进程（微信/QQ/飞书/钉钉/网易云关到托盘时重调主 exe 可唤出主窗；
+        # 绝不误触 wpscloudsvr.exe 等后台同步服务进程，WPS 无可见窗时统一走开始菜单 WPS Office.lnk 启动首页！）
+        _TRAY_WAKE_APPS = {"weixin", "wechat", "qq", "feishu", "lark", "dingtalk", "cloudmusic", "qqmusic"}
         if HAS_PSUTIL:
             for p in psutil.process_iter(["name", "exe"]):
                 try:
                     pname = (p.info.get("name") or "").lower()
                     pstem = pname[:-4] if pname.endswith(".exe") else pname
                     exe = p.info.get("exe") or ""
-                    if exe and os.path.isfile(exe) and any(kw == pstem or kw in pstem for kw in kws):
+                    if (
+                        pstem in _TRAY_WAKE_APPS
+                        and exe
+                        and os.path.isfile(exe)
+                        and any(kw == pstem for kw in kws)
+                    ):
                         subprocess.Popen([exe], shell=False)
                         return True, f"已从后台托盘唤出「{target}」", "Win32托盘唤醒"
                 except Exception:
                     continue
 
-        # Layer 3: 开始菜单 / 桌面快捷方式 + 注册表 App Paths 自动发现启动
+        # Layer 3: 开始菜单 / 桌面快捷方式 + 品牌前缀模糊容错 + 注册表 App Paths 自动发现启动
         if self._shortcut_cache is None:
             self._shortcut_cache = _scan_windows_shortcuts()
         best_lnk = ""
+        best_stem = ""
         for stem, path in self._shortcut_cache:
             if any(kw == stem for kw in kws):
-                best_lnk = path
+                best_lnk, best_stem = path, stem
                 break
         if not best_lnk:
             for stem, path in self._shortcut_cache:
                 if any(kw in stem for kw in kws):
-                    best_lnk = path
+                    best_lnk, best_stem = path, stem
                     break
+        # Layer 3.5: 中文 ASR 误听容错（如“网易营运业”与“网易云音乐”共享前2字品牌前缀 + 长度接近）
+        if not best_lnk:
+            tl = target.strip().lower()
+            best_score = 0.0
+            for stem, path in self._shortcut_cache:
+                if len(tl) < 2 or len(stem) < 2:
+                    continue
+                pref = 0
+                for a, b in zip(tl, stem):
+                    if a == b:
+                        pref += 1
+                    else:
+                        break
+                sim = difflib.SequenceMatcher(None, tl, stem).ratio()
+                score = sim + (0.38 if (pref >= 2 and abs(len(tl) - len(stem)) <= 3) else 0.0)
+                if score > best_score and score >= 0.72:
+                    best_score = score
+                    best_lnk, best_stem = path, stem
         if best_lnk:
             os.startfile(best_lnk)
-            return True, f"已为你启动「{target}」", "开始菜单启动"
+            disp = best_stem if best_stem else target
+            return True, f"已为你启动「{disp}」", "开始菜单启动"
 
         reg_exe = _find_registry_app_path(kws)
         if reg_exe:
@@ -752,10 +1709,70 @@ class DualTrackComputerController:
 
             if action.kind == "focus_or_launch":
                 target = str(action.params.get("target") or "")
+                # 若当前前台窗口本身就已经是该软件（例如正在 WPS 文档里说“回到WPS首页”），
+                # 绝不能傻调 startfile 敷衍说好啦，直接转交整页视觉闭环 Agent 操作界面！
+                fg = self.guard.get_foreground_window()
+                if fg and fg.allowed:
+                    kws = _expand_app_keywords(target)
+                    pstem = fg.process_name[:-4] if fg.process_name.endswith(".exe") else fg.process_name
+                    if any(kw and (kw == pstem or kw in pstem or kw in fg.title.lower()) for kw in kws):
+                        if any(k in action.summary for k in ("页面", "首页", "主页", "返回", "回到", "标签")):
+                            self.log(f"[控电脑] [{fg.process_name}] 已在前台，转交整页视觉闭环 Agent 处理界面切换…")
+                            return self._execute_gui_visual_act(action.summary, t0)
                 ok, msg, trk = self._focus_or_launch(target)
                 dt = int((time.time() - t0) * 1000)
+                if not ok:
+                    if fg and fg.allowed:
+                        self.log(f"[控电脑] 未找到独立软件「{target}」，自动转为整页视觉闭环 Agent 在 [{fg.process_name}] 内查找…")
+                        return self._execute_gui_visual_act(f"打开或点击{target}", t0)
                 self.log(f"[控电脑][{trk} {dt}ms] {'✅' if ok else '⚠'} {msg}")
                 return ControlResult(ok, msg, track=trk, risk_level=action.risk_level, elapsed_ms=dt)
+
+            if action.kind == "gui_visual_act":
+                instr = str(action.params.get("instruction") or action.summary or "").strip()
+                return self._execute_gui_visual_act(instr, t0)
+
+            if action.kind == "move_window_monitor":
+                target = str(action.params.get("target") or "").strip()
+                dest = str(action.params.get("destination") or "primary").strip()
+                snap = str(action.params.get("snap") or "").strip()
+                # 防呆兜底：若 LLM Agent 在 summary 里写了“右半屏/左半屏/最大化”却漏填 params.snap，自动补全！
+                if not snap and action.summary:
+                    if any(k in action.summary for k in ("右半屏", "右半边", "右边")):
+                        snap = "right_half"
+                    elif any(k in action.summary for k in ("左半屏", "左半边", "左边")):
+                        snap = "left_half"
+                    elif any(k in action.summary for k in ("上半屏", "上半边")):
+                        snap = "top_half"
+                    elif any(k in action.summary for k in ("下半屏", "下半边")):
+                        snap = "bottom_half"
+                    elif "最大化" in action.summary:
+                        snap = "maximize"
+                hwnd, disp_name = self._resolve_target_hwnd(target)
+                if not hwnd:
+                    return ControlResult(False, f"没找到可移动的窗口「{target or '当前窗口'}」", track="多屏窗口引擎", risk_level=action.risk_level)
+                ok, where = _move_hwnd_to_monitor(hwnd, dest, snap=snap)
+                dt = int((time.time() - t0) * 1000)
+                msg = f"已把「{disp_name}」移动到{where}" if ok else where
+                self.log(f"[控电脑][多屏移动 {dt}ms] {'✅' if ok else '⚠'} {msg}")
+                return ControlResult(ok, msg, track="Win32多屏引擎", risk_level=action.risk_level, elapsed_ms=dt)
+
+            if action.kind == "arrange_window":
+                target = str(action.params.get("target") or "").strip()
+                layout = str(action.params.get("layout") or "").strip()
+                hwnd, disp_name = self._resolve_target_hwnd(target)
+                if not hwnd:
+                    return ControlResult(False, f"没找到目标窗口「{target or '当前窗口'}」", track="窗口布局引擎", risk_level=action.risk_level)
+                ok, how = _arrange_hwnd(hwnd, layout)
+                dt = int((time.time() - t0) * 1000)
+                msg = f"已将「{disp_name}」{how}" if ok else how
+                self.log(f"[控电脑][窗口布局 {dt}ms] {'✅' if ok else '⚠'} {msg}")
+                return ControlResult(ok, msg, track="Win32窗口布局", risk_level=action.risk_level, elapsed_ms=dt)
+
+            if action.kind == "wait":
+                ms = max(50, min(3000, int(action.params.get("ms", 300))))
+                time.sleep(ms / 1000.0)
+                return ControlResult(True, f"等待 {ms}ms", track="时序控制", risk_level="L1", elapsed_ms=ms)
 
             if action.kind == "open_url":
                 url = str(action.params.get("url") or "")
@@ -763,6 +1780,13 @@ class DualTrackComputerController:
                 dt = int((time.time() - t0) * 1000)
                 self.log(f"[控电脑][原生 {dt}ms] ✅ {action.summary}")
                 return ControlResult(True, f"已为你{action.summary}", track="UIA/原生", risk_level=action.risk_level, elapsed_ms=dt)
+
+            if action.kind == "set_volume":
+                pct = max(0, min(100, int(action.params.get("percent", 50))))
+                _set_exact_volume_percent(pct)
+                dt = int((time.time() - t0) * 1000)
+                self.log(f"[控电脑][精准音量 {dt}ms] ✅ 已将系统音量调到 {pct}%")
+                return ControlResult(True, f"已把音量调到 {pct}%", track="Win32精准音量", risk_level=action.risk_level, elapsed_ms=dt)
 
             if action.kind == "media":
                 key = str(action.params.get("key") or "")
@@ -848,30 +1872,662 @@ class DualTrackComputerController:
                     self.log(f"[控电脑][技能缓存 {dt}ms] ✅ 命中历史技能「{target_name}」 @ ({cx},{cy})")
                     return ControlResult(True, f"已通过技能缓存点击「{target_name}」", track="技能缓存", risk_level=action.risk_level, elapsed_ms=dt)
 
-                # Track 2: 视觉 VLM 兜底定位
-                snap = self.guard.read_authorized_window(include_screenshot=True, force_allow_preview=True)
-                if snap.ok and snap.jpeg_bytes:
-                    pt = self._locate_via_vlm(target_name, fg, snap.jpeg_bytes)
-                    if pt:
-                        cx, cy = pt
-                        _click_screen_xy(cx, cy)
-                        l, t, r, b = fg.rect
-                        self._skill_cache[cache_key] = {
-                            "process": fg.process_name,
-                            "target": target_name,
-                            "control_name": target_name,
-                            "rel_x": round((cx - l) / max(1, r - l), 4),
-                            "rel_y": round((cy - t) / max(1, b - t), 4),
-                            "updated_at": time.time(),
-                        }
-                        self._save_cache()
-                        dt = int((time.time() - t0) * 1000)
-                        self.log(f"[控电脑][Track2 视觉VLM {dt}ms] ✅ 视觉定位并点击「{target_name}」 @ ({cx},{cy})")
-                        return ControlResult(True, f"已通过视觉识别点击「{target_name}」", track="视觉VLM兜底", risk_level=action.risk_level, elapsed_ms=dt)
-
-                dt = int((time.time() - t0) * 1000)
-                return ControlResult(False, f"在当前窗口未找到「{target_name}」控件", track="UIA+视觉", risk_level=action.risk_level, elapsed_ms=dt)
+                # Track 2: 统一升级走 RapidOCR + UIA Set-of-Mark 零漂移视觉引擎（彻底废弃旧版盲猜像素！）
+                return self._execute_gui_visual_act(f"点击{target_name}", t0)
 
             return ControlResult(False, f"不支持的动作类型: {action.kind}", risk_level=action.risk_level)
         except Exception as e:
             return ControlResult(False, f"执行失败: {e}", risk_level=action.risk_level, elapsed_ms=int((time.time() - t0) * 1000))
+
+    # ---------------- 本地 RapidOCR 像素级文本定位框 (0 像素漂移，纯 CPU ~0.8s) ----------------
+    def _ocr_scan_window(self, pil_img, win_rect: Tuple[int, int, int, int]) -> List[UIAControlNode]:
+        ocr = _get_ocr_engine(prefer_gpu=self.gpu_ocr_enabled)
+        if ocr is None or pil_img is None:
+            return []
+        try:
+            res, _ = ocr(np.array(pil_img), use_cls=False)
+            if not res:
+                return []
+            iw, ih = pil_img.size
+            wl, wt, wr, wb = win_rect
+            sx = (wr - wl) / max(1.0, float(iw))
+            sy = (wb - wt) / max(1.0, float(ih))
+            items: List[UIAControlNode] = []
+            for box, text, score in res:
+                txt = str(text or "").strip()
+                if not txt:
+                    continue
+                try:
+                    if float(score) < 0.45:
+                        continue
+                except Exception:
+                    pass
+                xs = [float(p[0]) for p in box]
+                ys = [float(p[1]) for p in box]
+                x1 = int(wl + min(xs) * sx)
+                y1 = int(wt + min(ys) * sy)
+                x2 = int(wl + max(xs) * sx)
+                y2 = int(wt + max(ys) * sy)
+                items.append(UIAControlNode(idx=0, name=txt, control_type="OCR", rect=(x1, y1, x2, y2)))
+            items.sort(key=lambda n: (n.center[1], n.center[0]))
+            for i, n in enumerate(items, start=1):
+                n.idx = i
+            return items
+        except Exception as e:
+            self.log(f"[控电脑][RapidOCR] 识别异常: {e}")
+            return []
+
+    # ---------------- 真正的整页视觉闭环 ReAct Agent (截整页→看图思考→执行→再截屏验效→自纠错) ----------------
+    def _build_prioritized_marks(self, pil_img, fg: WindowInfo) -> List[UIAControlNode]:
+        """提取整页 UI 元素并按 UI 交互优先级排序：
+        顶部标签/菜单栏 (y<18%) 与左侧导航栏 (x<22%) 永远排最前，绝不被正文长段落挤掉！
+        """
+        ocr_nodes = self._ocr_scan_window(pil_img, fg.rect)
+        uia_nodes = self.inspect_uia_controls(hwnd=fg.hwnd, max_items=25)
+        wl, wt, wr, wb = fg.rect
+        ww = max(1, wr - wl)
+        wh = max(1, wb - wt)
+
+        def _prio(n: UIAControlNode):
+            cx, cy = n.center
+            rx = (cx - wl) / ww
+            ry = (cy - wt) / wh
+            is_top_bar = (ry <= 0.16)
+            is_left_nav = (rx <= 0.22)
+            is_file_item = bool(re.search(r"(?:\.|[l1i,])(?:d[o0]cx?|x[l1i]sx?|pptx?|pdf)$", n.name.strip().lower()))
+            if is_top_bar:
+                return (0, cy, cx)
+            if is_file_item:
+                return (1, cy, cx)
+            if is_left_nav:
+                return (2, cy, cx)
+            return (3, cy, cx)
+
+        combined: List[UIAControlNode] = []
+        seen_pts: List[Tuple[int, int]] = []
+        for src in (ocr_nodes, uia_nodes):
+            for n in src:
+                cx, cy = n.center
+                if any(abs(cx - px) < 16 and abs(cy - py) < 12 for px, py in seen_pts):
+                    continue
+                seen_pts.append((cx, cy))
+                combined.append(UIAControlNode(
+                    idx=0,
+                    name=n.name[:42],
+                    control_type="文本" if n.control_type == "OCR" else n.control_type,
+                    rect=n.rect,
+                ))
+        combined.sort(key=_prio)
+        out = combined[:60]
+        for i, n in enumerate(out, start=1):
+            n.idx = i
+        return out
+
+    def _execute_gui_visual_act(self, instruction: str, t0: float, max_steps: Optional[int] = None) -> ControlResult:
+        """整页截图视觉闭环 ReAct Agent：
+        1. 永远把完整窗口截图（带不遮字编号框+边缘标尺）发给视觉模型，绝不蒙眼猜；
+        2. 每步执行完等待界面响应并拍新图计算像素变化率，让模型亲眼确认是否真的成功；
+        3. 支持 click / double_click / right_click / type_text / hotkey / scroll / launch_app / wait；
+        4. 默认支持 12 步长程规划（可在界面调至 25 步），确实没做到就诚实报告，绝不瞎说“好啦”！
+        """
+        if max_steps is None:
+            max_steps = max(4, min(25, int(getattr(self, "visual_max_steps", 12))))
+        fg = self.guard.get_foreground_window()
+        if not fg:
+            return ControlResult(False, "未检测到当前活动窗口", track="视觉闭环Agent", risk_level="L2")
+        if not fg.allowed:
+            return ControlResult(
+                False,
+                f"隐私保护拦截：{fg.deny_reason}（可在「读屏与双轨控电脑」页开启【完全放行模式】或将其加入白名单）",
+                track="隐私拦截",
+                risk_level="L2",
+                elapsed_ms=int((time.time() - t0) * 1000),
+            )
+
+        cfg = self.get_cfg()
+        base_url = (cfg.get("ai_base_url") or "").strip().rstrip("/")
+        model = (cfg.get("ai_model") or "").strip()
+        api_key = (cfg.get("ai_api_key") or "").strip() or "ollama"
+        if not base_url or not model:
+            return ControlResult(False, "请先在 AI 设置页配置支持视觉的大模型（如 DeepSeek-Flash / GLM-4V）", track="视觉闭环Agent", risk_level="L2")
+
+        clean_goal = _fix_asr_pc_homophones(instruction)
+        _bring_hwnd_to_front(fg.hwnd)
+        time.sleep(0.10)
+
+        step_history: List[str] = []
+        any_action_done = False
+
+        for step_idx in range(1, max_steps + 1):
+            if self.on_keepalive is not None:
+                try:
+                    self.on_keepalive()
+                except Exception:
+                    pass
+            cur_fg = self.guard.get_foreground_window() or fg
+            if not cur_fg.allowed:
+                return ControlResult(
+                    False,
+                    f"切换到了未授权窗口 ({cur_fg.process_name})，已安全停止（可在「读屏与双轨控电脑」页开启【完全放行模式】）",
+                    track="隐私拦截",
+                    risk_level="L2",
+                )
+
+            cap_rect = cur_fg.rect
+            # Windows 搜索框/开始菜单/冷启动小窗若自身 rect 过窄过扁，自动扩到主屏整屏以便模型看清全貌
+            if (cap_rect[2] - cap_rect[0]) < 320 or (cap_rect[3] - cap_rect[1]) < 240:
+                mons = list_monitors()
+                prim = next((m for m in mons if m.is_primary), mons[0] if mons else None)
+                if prim:
+                    cap_rect = prim.work
+
+            cached = self._consume_prewarm_cache(cur_fg, cap_rect) if step_idx == 1 else None
+            if cached is not None:
+                pil_full = cached["pil_full"]
+                marks = cached["marks"]
+                som_jpg = cached["som_jpg"]
+                b64 = cached["b64"]
+                cache_tag = f"⚡命中说话预热缓存(省{cached.get('build_ms', 0)}ms)"
+            else:
+                t_cap = time.time()
+                pil_full = self.guard.capture_window_pil(cap_rect, max_width=1280)
+                if pil_full is None:
+                    return ControlResult(False, "截取当前软件整页画面失败", track="视觉闭环Agent", risk_level="L2")
+                cap_win = WindowInfo(
+                    hwnd=cur_fg.hwnd, title=cur_fg.title, process_name=cur_fg.process_name,
+                    pid=cur_fg.pid, rect=cap_rect, is_foreground=True, allowed=True,
+                )
+                marks = self._build_prioritized_marks(pil_full, cap_win)
+                som_jpg = _render_som_and_grid_jpeg(pil_full, cap_rect, marks[:48])
+                b64 = base64.b64encode(som_jpg).decode("ascii")
+                cache_tag = f"实时截屏+OCR({int((time.time() - t_cap)*1000)}ms/{_OCR_ENGINE_DEVICE.upper()})"
+
+            wl, wt, wr, wb = cap_rect
+            ww, wh = max(1, wr - wl), max(1, wb - wt)
+            mark_lines = []
+            for m in marks[:48]:
+                nx = int((m.center[0] - wl) * 1000 / ww)
+                ny = int((m.center[1] - wt) * 1000 / wh)
+                mark_lines.append(f"[{m.idx}] ({m.control_type} x={nx},y={ny}) {m.name}")
+            marks_txt = "\n".join(mark_lines) or "（无文本标号，请直接看图按边缘 0..1000 标尺定位）"
+            hist_txt = "\n".join(step_history) if step_history else "（尚未执行任何操作，这是第 1 步观察）"
+
+            prompt = (
+                f"你是一个严谨的 Windows 桌面视觉操作 Agent（第 {step_idx}/{max_steps} 步闭环观察）。\n"
+                f"当前活动窗口：「{cur_fg.title}」（进程 {cur_fg.process_name}）\n"
+                f"用户的目标指令：「{clean_goal}」（注意自动容错中文语音同音字，如“卧的文档/字的文章=Word文档”）\n\n"
+                f"【已执行的步骤与画面验证结果】\n{hist_txt}\n\n"
+                f"【当前整页截图中精确标注的红框元素 [1]..[{min(48, len(marks))}]】\n{marks_txt}\n\n"
+                "请你先认真看截图画面，再决定这一步做什么（严格只输出一个 JSON 对象，不要输出任何额外文字）：\n"
+                "1. 如果你亲眼看到当前截图及历史步骤已经全部达成了用户目标（必须确实执行过动作且全部子目标都已完成；若用户只是问当前界面里有什么内容，第 1 步看清后可直接 done=true 并在 reply 中简明口语回答），输出：\n"
+                '   {"thought":"不超过25字简短依据","done":true,"failed":false,"reply":"用自然口语完整回答用户（若用户问了列表/文件内容请直接念出重点）"}\n'
+                "2. 如果目标尚未完成，请执行最精准的一步操作（点文字/标签/按钮/文件列表项时优先用 mark_id，纯无字图标才用 x,y 0..1000 坐标）：\n"
+                '   {"thought":"简要说明为什么这样做","done":false,"failed":false,'
+                '"action":"click|double_click|right_click|type_text|hotkey|scroll|launch_app|wait",'
+                '"mark_id":数字或null,"x":0到1000或null,"y":0到1000或null,"text":"","keys":[],"target":"","delta":0,"summary":"这一步动作"}\n'
+                "   ★ 关键提示：\n"
+                "   - 需要打开或切换到另一个桌面软件（如 QQ/微信/Edge浏览器/网易云音乐/WPS/Steam）时，直接用 action=\"launch_app\" 并把软件名填在 target（例如 target:\"QQ\"），一次即可精准启动，比找任务栏或开始菜单快且稳！\n"
+                "   - 在 WPS 文档界面想回到首页时，请看画面最左上角的「WPS Office」标签页并单击它（不要点正文文字！）；\n"
+                "   - 打开 WPS 最近文档列表里的文档请用 double_click 对应文件名的 mark_id；注意 WPS Office 打开的 .doc/.docx 就是 Word 文档（.xlsx=Excel，.pptx=PPT），一旦打开了对应的文档文件即可直接判定 done=true，绝不要再尝试启动 Microsoft Word！\n"
+                "   - 如果上一步画面几乎无变化(diff<0.3%)，说明点偏或没生效，务必换正确位置/方式重试，绝不要谎称已完成！\n"
+                "3. 如果确认画面中根本找不到目标或无法完成，请诚实输出：\n"
+                '   {"thought":"原因","done":false,"failed":true,"reply":"诚实告诉用户为什么没做到"}'
+            )
+
+            # 优先路由：若用户有独显并开启了本地 GPU 视觉模型 (Ollama)，先走本地零网络延迟；
+            # 若本地 Ollama 未启动/超时，则自动无缝回退到云端大模型，绝不卡死！
+            use_local_vlm = bool(self.local_vlm_enabled and self.local_vlm_model and self.local_vlm_url)
+            call_targets = []
+            if use_local_vlm:
+                call_targets.append(("本地GPU", self.local_vlm_url, self.local_vlm_model, "ollama", 12))
+            call_targets.append(("云端", base_url, model, api_key, 28))
+
+            obj = None
+            last_err = ""
+            for tag_route, tgt_url, tgt_model, tgt_key, tgt_timeout in call_targets:
+                body = {
+                    "model": tgt_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            ],
+                        }
+                    ],
+                    "max_tokens": 600,
+                    "temperature": 0.0,
+                }
+                if "deepseek" in tgt_url.lower() or tgt_model.lower().startswith("deepseek"):
+                    body["thinking"] = {"type": "disabled"}
+
+                max_attempts = 2 if tag_route == "云端" else 1
+                for att in range(1, max_attempts + 1):
+                    try:
+                        t_vlm = time.time()
+                        att_tag = f"(重试)" if att > 1 else ""
+                        self.log(
+                            f"[视觉ReAct][第{step_idx}/{max_steps}步] {cache_tag} ({len(som_jpg)//1024}KB, {len(marks)}标号) "
+                            f"-> [{tag_route}{att_tag}] {tgt_model} 思考…"
+                        )
+                        resp = requests.post(
+                            f"{tgt_url}/chat/completions",
+                            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tgt_key}"},
+                            json=body,
+                            timeout=tgt_timeout,
+                        )
+                        if resp.status_code != 200:
+                            err_s = resp.text[:120].replace("\n", " ")
+                            last_err = f"[{tag_route}] HTTP {resp.status_code}: {err_s}"
+                            self.log(f"[视觉ReAct] {last_err}")
+                            if resp.status_code >= 500 and att < max_attempts:
+                                time.sleep(0.45)
+                                continue
+                            break
+                        raw_txt = resp.json()["choices"][0]["message"]["content"]
+                        m_js = re.search(r"\{.*\}", raw_txt, flags=re.S)
+                        if not m_js:
+                            last_err = f"[{tag_route}] 未解析到 JSON: {raw_txt[:100]}"
+                            self.log(f"[视觉ReAct] {last_err}")
+                            break
+                        obj = json.loads(m_js.group(0))
+                        self.log(f"[视觉ReAct][{tag_route}耗时 {int((time.time() - t_vlm)*1000)}ms]")
+                        break
+                    except Exception as e:
+                        last_err = f"[{tag_route}] 网络异常: {type(e).__name__}"
+                        if att < max_attempts:
+                            self.log(f"[视觉ReAct] [{tag_route}] 连接闪断({type(e).__name__})，0.5s 后自动重试…")
+                            time.sleep(0.5)
+                            continue
+                        self.log(
+                            f"[视觉ReAct] [{tag_route}] 调用异常: {e}"
+                            + ("，自动回退云端模型…" if tag_route == "本地GPU" else "")
+                        )
+                if obj is not None:
+                    break
+
+            if obj is None:
+                friendly_err = (
+                    "刚刚网络波动没连上云端模型，你再说一遍试试"
+                    if ("网络异常" in last_err or "HTTP 5" in last_err)
+                    else "刚刚视觉模型响应异常，你再说一遍试试"
+                )
+                return ControlResult(False, friendly_err, track="视觉闭环Agent", risk_level="L2")
+
+            thought = str(obj.get("thought") or "").strip()
+            if thought:
+                self.log(f"[视觉ReAct][思考] {thought[:100]}")
+
+            if obj.get("failed"):
+                msg = str(obj.get("reply") or thought or "没能在当前界面完成这个操作")
+                return ControlResult(False, msg, track=f"视觉闭环({step_idx}步)", risk_level="L2", elapsed_ms=int((time.time() - t0) * 1000))
+
+            if obj.get("done"):
+                is_info_q = any(k in clean_goal for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "看看", "念一下", "读一下"))
+                if not any_action_done and step_idx == 1 and not is_info_q:
+                    # 防止纯操作任务第 1 步什么都没做就敷衍说 done（纯信息问答允许第 1 步直接看图作答）
+                    step_history.append("第1步未执行任何动作，请确认是否真的已经达成目标，若未达成请立刻执行操作。")
+                    continue
+                msg = str(obj.get("reply") or f"已完成：{clean_goal}")
+                dt = int((time.time() - t0) * 1000)
+                self.log(f"[视觉ReAct][验收通过 {dt}ms] ✅ {msg}")
+                return ControlResult(True, msg, track=f"视觉闭环({step_idx}步)", risk_level="L2", elapsed_ms=dt)
+
+            act_name = str(obj.get("action") or "").strip().lower()
+            act_sum = str(obj.get("summary") or act_name)
+            # 安全检查：仅针对本步动作摘要和参数做分级判定（不混入 thought 避免误判），并同步回填 risk_level！
+            probe_act = ControlAction(
+                kind="click_xy" if "click" in act_name else act_name,
+                summary=act_sum,
+                params={"text": obj.get("text", ""), "keys": obj.get("keys", []), "target": obj.get("target", "")},
+            )
+            risk = classify_action_risk(probe_act)
+            probe_act.risk_level = risk
+            if risk == "L3" or (risk == "L2" and not self.allow_l2_auto):
+                if self.confirm_fn is None or not bool(self.confirm_fn(probe_act)):
+                    return ControlResult(False, f"已取消操作：{act_sum}", track="安全拦截", risk_level=risk, denied=True)
+
+            # 执行本步动作
+            executed_desc = ""
+            clicked_mark_name = ""
+            if act_name in ("click", "double_click", "right_click"):
+                cx, cy = -1, -1
+                mid = obj.get("mark_id")
+                if mid is not None:
+                    try:
+                        hit = next((n for n in marks if n.idx == int(mid)), None)
+                        if hit is not None:
+                            cx, cy = hit.center
+                            clicked_mark_name = hit.name
+                            executed_desc = f"{act_name} 标号[{hit.idx}]「{hit.name}」@({cx},{cy})"
+                    except Exception:
+                        pass
+                if cx < 0 and obj.get("x") is not None and obj.get("y") is not None:
+                    nx = max(0.0, min(1000.0, float(obj["x"]))) / 1000.0
+                    ny = max(0.0, min(1000.0, float(obj["y"]))) / 1000.0
+                    cx = int(wl + ww * nx)
+                    cy = int(wt + wh * ny)
+                    executed_desc = f"{act_name} 坐标({cx},{cy})"
+                if cx < 0:
+                    step_history.append(f"第{step_idx}步无效：未给出有效 mark_id 或 x/y 坐标，请重新指定。")
+                    continue
+                _bring_hwnd_to_front(cur_fg.hwnd)
+                time.sleep(0.05)
+                _click_screen_xy(cx, cy, double=(act_name == "double_click"), right=(act_name == "right_click"))
+                any_action_done = True
+            elif act_name == "type_text":
+                txt_in = str(obj.get("text") or "")
+                if txt_in:
+                    _type_unicode_text(txt_in)
+                    executed_desc = f"输入文字「{txt_in[:20]}」"
+                    any_action_done = True
+            elif act_name == "hotkey":
+                keys = list(obj.get("keys") or [])
+                if keys:
+                    _press_hotkey(keys)
+                    executed_desc = f"快捷键 {'+'.join(keys)}"
+                    any_action_done = True
+            elif act_name == "launch_app":
+                app_tgt = str(obj.get("target") or obj.get("text") or "").strip()
+                if not app_tgt:
+                    step_history.append(f"第{step_idx}步 launch_app 缺少 target 软件名。")
+                    continue
+                ok_l, msg_l, trk_l = self._focus_or_launch(app_tgt)
+                executed_desc = f"启动/切换软件「{app_tgt}」({trk_l}: {'成功' if ok_l else '失败'})"
+                if ok_l:
+                    any_action_done = True
+                    # 若是冷启动（开始菜单/注册表），智能轮询最多 2.8s 等目标新窗口弹出，避免模型以为没打开而白白重试！
+                    if "切前台" in trk_l:
+                        time.sleep(0.35)
+                    else:
+                        tgt_kws = _expand_app_keywords(app_tgt)
+                        dl_wait = time.time() + 2.8
+                        time.sleep(0.8)
+                        while time.time() < dl_wait:
+                            fg_chk = self.guard.get_foreground_window()
+                            if fg_chk and fg_chk.hwnd != cur_fg.hwnd:
+                                pstem = fg_chk.process_name[:-4] if fg_chk.process_name.endswith(".exe") else fg_chk.process_name
+                                if any(k and (k in pstem or k in fg_chk.title.lower()) for k in tgt_kws):
+                                    time.sleep(0.35)
+                                    break
+                            time.sleep(0.25)
+            elif act_name == "scroll":
+                delta = int(obj.get("delta") or -5)
+                _scroll_screen(delta)
+                executed_desc = f"滚动页面 delta={delta}"
+                any_action_done = True
+            elif act_name == "wait":
+                time.sleep(0.8)
+                executed_desc = "等待界面加载"
+            else:
+                step_history.append(f"第{step_idx}步动作 {act_name} 不受支持，请使用 click/double_click/hotkey/type_text/scroll/launch_app。")
+                continue
+
+            # 等待界面响应并截新图做客观像素验效！
+            time.sleep(0.75)
+            after_fg = self.guard.get_foreground_window() or cur_fg
+            after_img = self.guard.capture_window_pil(after_fg.rect, max_width=1280)
+            diff_pct = _image_diff_pct(pil_full, after_img) if after_fg.hwnd == cur_fg.hwnd else 100.0
+            title_changed = (after_fg.title != cur_fg.title)
+            verdict_note = (
+                f"窗口标题变为「{after_fg.title[:24]}」" if title_changed
+                else (f"画面变化 {diff_pct:.1f}%" if diff_pct >= 0.4 else f"⚠ 画面几乎无变化({diff_pct:.1f}%)，可能未点中目标，请看新截图重新调整！")
+            )
+            step_log = f"第{step_idx}步执行了：{executed_desc} -> 结果：{verdict_note}"
+            step_history.append(step_log)
+            self.log(f"[视觉ReAct] {step_log}")
+
+            # 物理铁证早验真：对于单步明确目标，一旦窗口标题已经实打实切到目标页面/文档，
+            # 无需再花 4~6 秒重复 OCR 整篇文档正文 + 二次请求云端确认，立刻秒验收播报！
+            is_multi_goal = any(k in clean_goal for k in ("然后", "并且", "接着", "再打开", "并打开", "再点", "并点"))
+            if not is_multi_goal and title_changed and any_action_done:
+                cm_low = clicked_mark_name.lower()
+                old_low = (cur_fg.title or "").lower()
+                af_low = (after_fg.title or "").lower()
+                doc_exts = (".doc", ".xls", ".ppt", ".pdf", ".txt")
+                doc_opened = (
+                    act_name == "double_click"
+                    and any(ext in af_low for ext in doc_exts)
+                    and (not any(ext in old_low for ext in doc_exts) or af_low != old_low)
+                )
+                home_returned = (
+                    any(k in clean_goal for k in ("首页", "主页"))
+                    and "wps office" in af_low
+                    and not any(ext in af_low for ext in doc_exts)
+                )
+                if doc_opened or home_returned:
+                    dt = int((time.time() - t0) * 1000)
+                    # 用真实新窗口标题（比 OCR 识别名更准确，不会出现“可卡来来”错别字）
+                    real_doc = after_fg.title.split(" - ")[0].strip() if doc_opened else ""
+                    fast_msg = f"已为你打开「{real_doc or clicked_mark_name}」" if doc_opened else "已为你回到 WPS 首页"
+                    self.log(f"[视觉ReAct][物理秒验真 {dt}ms] ✅ {fast_msg}（窗口标题已确认为「{after_fg.title[:28]}」）")
+                    return ControlResult(True, fast_msg, track=f"视觉闭环({step_idx}步秒验)", risk_level="L2", elapsed_ms=dt)
+
+        dt = int((time.time() - t0) * 1000)
+        return ControlResult(
+            False,
+            f"尝试了 {max_steps} 步仍未确认完成「{clean_goal}」，你可以再描述具体一点位置。",
+            track=f"视觉闭环({max_steps}步未确认)",
+            risk_level="L2",
+            elapsed_ms=dt,
+        )
+
+    # ---------------- 窗口定位 + Agentic 多步工具规划器 ----------------
+    def _resolve_target_hwnd(self, target: str) -> Tuple[Optional[int], str]:
+        if target:
+            kws = _expand_app_keywords(target)
+            hit = _find_any_window_matching(kws)
+            if hit:
+                return hit[0], hit[2][:20]
+            # 若目标在托盘里还没显式窗口，尝试先唤起一次再找
+            ok, _msg, _trk = self._focus_or_launch(target)
+            if ok:
+                time.sleep(0.35)
+                hit2 = _find_any_window_matching(kws)
+                if hit2:
+                    return hit2[0], hit2[2][:20]
+            return None, target
+        fg = self.guard.get_foreground_window()
+        if fg:
+            return fg.hwnd, fg.title[:20]
+        return None, ""
+
+    def plan_with_llm(self, user_text: str) -> List[ControlAction]:
+        """Stage B: Agentic 多步自然语言规划器（自动纠正 ASR 同音字 + 组合多步系统工具）。"""
+        cfg = self.get_cfg()
+        base_url = (cfg.get("ai_base_url") or "").strip().rstrip("/")
+        model = (cfg.get("ai_model") or "").strip()
+        api_key = (cfg.get("ai_api_key") or "").strip() or "ollama"
+        if not base_url or not model:
+            return []
+
+        mons = list_monitors()
+        mon_desc = ", ".join(
+            f"{'主屏' if m.is_primary else '副屏'}({m.orientation} {m.width}x{m.height}, x={m.work[0]}..{m.work[2]})"
+            for m in mons
+        ) or "单屏"
+        wins = self.guard.list_visible_windows(limit=12)
+        win_desc = ", ".join(f"{w.process_name}:{w.title[:16]}" for w in wins) or "无"
+
+        sys_prompt = (
+            "你是 Windows 电脑操作 Agent 规划器。请根据用户口语（注意自动纠正中文语音识别同音错字，如“复评=副屏”“主频=主屏”），"
+            "判断用户是否要操控电脑，并只输出一个 JSON 对象，不要输出任何额外文字！\n"
+            f"当前显示器：{mon_desc}\n"
+            f"当前可见窗口：{win_desc}\n"
+            "可用工具 kind 与 params（铁律：打开已安装桌面软件如微信/QQ/网易云音乐/Steam/VS Code 必须用 focus_or_launch，绝不能用 open_url 打开官网！）：\n"
+            '1. focus_or_launch: {"target":"微信"}（打开/启动/切到前台任意桌面软件）\n'
+            '2. move_window_monitor: {"target":"微信","destination":"primary|secondary|portrait|landscape|left|right|other","snap":"|left_half|right_half|top_half|bottom_half|maximize"}（用户提到“右半屏/左半屏/最大化”时 snap 必须填对应英文值！）\n'
+            '3. arrange_window: {"target":"微信","layout":"maximize|minimize|restore|left_half|right_half|top_half|bottom_half|center|close"}\n'
+            '4. open_url: {"url":"https://..."}（仅用于明确打开网页或搜索，不用于打开本地软件）\n'
+            '5. gui_visual_act: {"instruction":"打开第一个Word文档"}（在当前打开的软件界面内部看图查找并点击文档/文件/菜单/列表项/视频/聊天对象！）\n'
+            '6. click_uia: {"target_name":"按钮文字"}\n'
+            '7. type_text: {"text":"要输入的文字"}\n'
+            '8. hotkey: {"keys":["ctrl","c"]}\n'
+            '9. set_volume: {"percent":10}（精确设置音量 0~100%，如“调到10%”填 10，“调到最大”填 100）\n'
+            '10. media: {"key":"vol_up|vol_down|vol_mute|media_play_pause|media_next|media_prev","repeat":4}\n'
+            '11. scroll: {"delta":-5}\n'
+            '12. wait: {"ms":500}\n'
+            '如果这不是电脑操作指令（只是普通聊天），输出：{"is_pc_action": false, "actions": []}\n'
+            '如果是电脑操作指令，最多输出 5 步：{"is_pc_action": true, "actions": [{"kind":"...","summary":"简短中文动作描述","params":{...}}]}'
+        )
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": _fix_asr_pc_homophones(user_text)},
+            ],
+            "max_tokens": 260,
+            "temperature": 0.0,
+        }
+        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
+            body["thinking"] = {"type": "disabled"}
+        try:
+            t0 = time.time()
+            resp = requests.post(
+                f"{base_url}/chat/completions",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                json=body,
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return []
+            txt = resp.json()["choices"][0]["message"]["content"]
+            m = re.search(r"\{.*\}", txt, flags=re.S)
+            if not m:
+                return []
+            obj = json.loads(m.group(0))
+            if not obj.get("is_pc_action"):
+                return []
+            valid_kinds = {
+                "focus_or_launch", "move_window_monitor", "arrange_window", "gui_visual_act",
+                "open_url", "open_app", "click_uia", "type_text", "hotkey",
+                "set_volume", "media", "scroll", "wait",
+            }
+            actions: List[ControlAction] = []
+            for item in (obj.get("actions") or [])[:5]:
+                k = str(item.get("kind") or "").strip()
+                if k not in valid_kinds:
+                    continue
+                act = ControlAction(
+                    kind=k,
+                    summary=str(item.get("summary") or k),
+                    params=dict(item.get("params") or {}),
+                    track="Agent规划",
+                )
+                act.risk_level = classify_action_risk(act)
+                actions.append(act)
+            if actions:
+                self.log(f"[控电脑][Agent规划 {(time.time() - t0)*1000:.0f}ms] 生成 {len(actions)} 步操作: " + " → ".join(a.summary for a in actions))
+            return actions
+        except Exception as e:
+            self.log(f"[控电脑][Agent规划] 调用异常: {e}")
+            return []
+
+    def handle_natural_instruction(self, user_text: str, allow_override_enable: bool = False) -> Optional[ControlResult]:
+        """双轨混合分层控电脑总入口（准确度与速度兼得）：
+        1) Stage A 混合拆句快轨：先把多步口语拆成独立子句，每条子句各自走最快轨道——
+           例如「回到首页，然后打开VSCode、QQ、微信」中“回到首页”走 1 步视觉秒验，后 3 个软件走 50ms Win32 连发，
+           总耗时从 35s 压缩到 ~5s！
+        2) 单句应用内复杂交互（点击某图标/菜单/未知界面操作）-> 走整页截图视觉闭环 ReAct Agent。
+        3) Stage B 跨软件/复杂混合任务 -> LLM 多步工具规划器 + 逐步执行。
+        """
+        if not self.enabled and not allow_override_enable:
+            return None
+
+        clean = _fix_asr_pc_homophones(user_text)
+        fg = self.guard.get_foreground_window()
+
+        # Stage A: 优先拆句混合快轨（可把“视觉1步 + 多个50ms软件秒开 + 1%精准音量”无缝串联！）
+        fast_steps, all_matched = parse_multi_computer_commands(clean)
+        if fast_steps and all_matched:
+            if len(fast_steps) == 1:
+                return self.execute_action(fast_steps[0], allow_override_enable=allow_override_enable)
+            return self._execute_action_batch(
+                fast_steps,
+                track_tag=f"混合快轨({len(fast_steps)}连发)",
+                allow_override_enable=allow_override_enable,
+            )
+
+        # 单句明确界面内操作（无多步连词）-> 直接进整页视觉闭环 ReAct Agent
+        in_app_nav_cues = (
+            "首页", "主页", "返回", "回到", "页面", "标签", "左上", "右上", "左下", "右下",
+            "点击", "点一下", "点开", "按钮", "菜单", "文档", "表格", "云盘", "新建",
+        )
+        clauses = _split_multi_command_clauses(clean)
+        if fg and len(clauses) <= 1 and any(k in clean for k in in_app_nav_cues):
+            if "桌面" not in clean and "移到" not in clean and "移动到" not in clean and "音量" not in clean:
+                act = ControlAction(
+                    "gui_visual_act",
+                    clean,
+                    {"instruction": clean},
+                    risk_level="L2",
+                    track="视觉闭环Agent",
+                )
+                return self.execute_action(act, allow_override_enable=allow_override_enable)
+
+        # Stage B: 复杂多步任务 -> Agent 规划器拆解成确定性系统工具 + 视觉步骤
+        if not looks_like_computer_intent(clean) and not fast_steps:
+            return None
+
+        steps = self.plan_with_llm(clean)
+        if steps:
+            return self._execute_action_batch(steps, track_tag=f"Agent多步({len(steps)}步)", allow_override_enable=allow_override_enable)
+
+        # 兜底：若当前前景窗口已授权，交由整页视觉闭环 ReAct 尝试完成
+        if fg and fg.allowed:
+            act = ControlAction("gui_visual_act", clean, {"instruction": clean}, risk_level="L2", track="视觉闭环Agent")
+            return self.execute_action(act, allow_override_enable=allow_override_enable)
+        return None
+
+    def _execute_action_batch(
+        self,
+        steps: List[ControlAction],
+        track_tag: str,
+        allow_override_enable: bool = False,
+    ) -> ControlResult:
+        t0 = time.time()
+        msgs: List[str] = []
+        all_ok = True
+        any_denied = False
+        for idx, act in enumerate(steps):
+            res = self.execute_action(act, allow_override_enable=allow_override_enable)
+            if res.denied:
+                any_denied = True
+                all_ok = False
+                msgs.append(res.message)
+                break
+            if act.kind != "wait":
+                msgs.append(res.message)
+            if not res.ok:
+                all_ok = False
+            # 优雅从容的一步一步操作节奏；若刚启动软件且下一步要看界面点选，智能轮询等待主窗口渲染完成（最多 3.5s）
+            if idx + 1 < len(steps) and act.kind != "wait":
+                nxt = steps[idx + 1]
+                if act.kind in ("focus_or_launch", "open_app") and nxt.kind in ("gui_visual_act", "click_uia", "type_text"):
+                    tgt_kws = _expand_app_keywords(str(act.params.get("target") or act.summary or ""))
+                    deadline = time.time() + 3.5
+                    time.sleep(1.0)
+                    while time.time() < deadline:
+                        fg_now = self.guard.get_foreground_window()
+                        if fg_now:
+                            fw = fg_now.rect[2] - fg_now.rect[0]
+                            fh = fg_now.rect[3] - fg_now.rect[1]
+                            pstem = fg_now.process_name[:-4] if fg_now.process_name.endswith(".exe") else fg_now.process_name
+                            if fw >= 450 and fh >= 320 and (not tgt_kws or any(k and (k in pstem or k in fg_now.title.lower()) for k in tgt_kws)):
+                                time.sleep(0.55)  # 留 0.55s 给主界面内容绘制完毕
+                                break
+                        time.sleep(0.3)
+                else:
+                    time.sleep(0.65)
+
+        dt = int((time.time() - t0) * 1000)
+        summary = "，".join(m for m in msgs if m) or "已全部执行完成"
+        return ControlResult(
+            ok=all_ok,
+            message=summary,
+            track=track_tag,
+            risk_level=max((a.risk_level for a in steps), default="L1"),
+            elapsed_ms=dt,
+            denied=any_denied,
+        )
