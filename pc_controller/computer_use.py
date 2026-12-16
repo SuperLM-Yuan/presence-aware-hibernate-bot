@@ -543,6 +543,7 @@ APP_KEYWORD_MAP: Dict[str, List[str]] = {
     "代码": ["code", "visual studio code"],
     "网易云": ["cloudmusic", "网易云音乐"],
     "网易音乐": ["cloudmusic", "网易云音乐"],
+    "wps": ["wps", "wps office", "wpsoffice", "ksolaunch"],
     "网易云音乐": ["cloudmusic", "网易云音乐"],
     "qq音乐": ["qqmusic", "qq音乐"],
     "steam": ["steam", "steamwebhelper"],
@@ -713,13 +714,21 @@ def _move_hwnd_to_monitor(hwnd: int, dest: str, snap: str = "") -> Tuple[bool, s
 
     # 双次 SetWindowPos：第 1 次跨屏触发目标屏 WM_DPICHANGED 缩放适应，
     # 80ms 后第 2 次锁定最终精准半屏坐标，彻底防止微信等软件跨屏时弹回原尺寸！
-    user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW)
+    ok1 = bool(user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW))
     time.sleep(0.08)
-    user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW)
+    ok2 = bool(user32.SetWindowPos(hwnd, 0, int(nx), int(ny), int(nw), int(nh), SWP_NOZORDER | SWP_SHOWWINDOW))
     _bring_hwnd_to_front(hwnd)
     if snap == "maximize" or was_max:
         time.sleep(0.05)
         user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+    # 真实落位验真：检测目标窗口中心是否真的移进了目标屏幕（防止任务管理器等管理员窗口被 Windows UIPI 拦截却误报“好啦！”）
+    after_rc = _get_hwnd_rect(hwnd)
+    acx = (after_rc[0] + after_rc[2]) // 2
+    acy = (after_rc[1] + after_rc[3]) // 2
+    in_target_mon = (wl - 60 <= acx <= wr + 60) and (wt - 60 <= acy <= wb + 60)
+    if (not ok1 and not ok2) or not in_target_mon:
+        return False, "该窗口可能是管理员权限运行的（如任务管理器），Windows 拦截了普通权限移动，请以管理员身份运行 Lumo 后再试"
 
     mon_lbl = "主屏" if tgt.is_primary else f"副屏({tgt.orientation})"
     snap_cn = {
@@ -743,6 +752,26 @@ def _arrange_hwnd(hwnd: int, layout: str) -> Tuple[bool, str]:
         user32.ShowWindow(hwnd, SW_RESTORE)
         _bring_hwnd_to_front(hwnd)
         return True, "还原窗口"
+    if lay == "shrink":
+        # 智能缩小窗口：若当前是最大化则还原为常规窗口；若已是普通窗口则等比缩至 72% 并居中
+        if user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            _bring_hwnd_to_front(hwnd)
+            return True, "取消最大化并缩小窗口"
+        mons = list_monitors()
+        cur_rc = _get_hwnd_rect(hwnd)
+        cx = (cur_rc[0] + cur_rc[2]) // 2
+        cy = (cur_rc[1] + cur_rc[3]) // 2
+        cur_mon = min(mons, key=lambda m: (m.center[0] - cx) ** 2 + (m.center[1] - cy) ** 2) if mons else MonitorInfo(0, True, (0, 0, 1920, 1080))
+        wl, wt, wr, wb = cur_mon.work
+        nw = max(560, int((cur_rc[2] - cur_rc[0]) * 0.72))
+        nh = max(400, int((cur_rc[3] - cur_rc[1]) * 0.72))
+        nx = wl + max(0, (cur_mon.width - nw) // 2)
+        ny = wt + max(0, (cur_mon.height - nh) // 2)
+        if not bool(user32.SetWindowPos(hwnd, 0, nx, ny, nw, nh, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口缩放（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
+        _bring_hwnd_to_front(hwnd)
+        return True, "缩小窗口"
     if lay == "close":
         _bring_hwnd_to_front(hwnd)
         time.sleep(0.05)
@@ -761,25 +790,30 @@ def _arrange_hwnd(hwnd: int, layout: str) -> Tuple[bool, str]:
     mw, mh = cur_mon.width, cur_mon.height
 
     if lay == "left_half":
-        user32.SetWindowPos(hwnd, 0, wl, wt, mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        if not bool(user32.SetWindowPos(hwnd, 0, wl, wt, mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口移动（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
         _bring_hwnd_to_front(hwnd)
         return True, "放到了左半屏"
     if lay == "right_half":
-        user32.SetWindowPos(hwnd, 0, wl + mw // 2, wt, mw - mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        if not bool(user32.SetWindowPos(hwnd, 0, wl + mw // 2, wt, mw - mw // 2, mh, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口移动（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
         _bring_hwnd_to_front(hwnd)
         return True, "放到了右半屏"
     if lay == "top_half":
-        user32.SetWindowPos(hwnd, 0, wl, wt, mw, mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)
+        if not bool(user32.SetWindowPos(hwnd, 0, wl, wt, mw, mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口移动（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
         _bring_hwnd_to_front(hwnd)
         return True, "放到了上半屏"
     if lay == "bottom_half":
-        user32.SetWindowPos(hwnd, 0, wl, wt + mh // 2, mw, mh - mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)
+        if not bool(user32.SetWindowPos(hwnd, 0, wl, wt + mh // 2, mw, mh - mh // 2, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口移动（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
         _bring_hwnd_to_front(hwnd)
         return True, "放到了下半屏"
     if lay == "center":
         nw = min(max(420, cur_rc[2] - cur_rc[0]), int(mw * 0.8))
         nh = min(max(320, cur_rc[3] - cur_rc[1]), int(mh * 0.8))
-        user32.SetWindowPos(hwnd, 0, wl + (mw - nw) // 2, wt + (mh - nh) // 2, nw, nh, SWP_NOZORDER | SWP_SHOWWINDOW)
+        if not bool(user32.SetWindowPos(hwnd, 0, wl + (mw - nw) // 2, wt + (mh - nh) // 2, nw, nh, SWP_NOZORDER | SWP_SHOWWINDOW)):
+            return False, "Windows 拦截了该窗口移动（可能是管理员权限窗口，请以管理员身份运行 Lumo）"
         _bring_hwnd_to_front(hwnd)
         return True, "居中显示"
     return False, f"不支持的布局 {layout}"
@@ -787,9 +821,13 @@ def _arrange_hwnd(hwnd: int, layout: str) -> Tuple[bool, str]:
 
 def _expand_app_keywords(target: str) -> List[str]:
     t = (target or "").strip().lower()
-    out = [t] if t else []
+    stem = t[:-4] if t.endswith(".exe") else t
+    out: List[str] = []
+    for item in (stem, t):
+        if item and item not in out:
+            out.append(item)
     for k, vals in APP_KEYWORD_MAP.items():
-        if k == t or k in t:
+        if k == stem or k in stem:
             for v in vals:
                 if v not in out:
                     out.append(v)
@@ -941,10 +979,15 @@ def _fix_asr_pc_homophones(text: str) -> str:
         ("握的文道", "Word文档"), ("握的文档", "Word文档"), ("握得文道", "Word文档"),
         ("第一个味的", "第一个Word文档"), ("味的文档", "Word文档"),
         ("文件讲", "文件夹"), ("文件加", "文件夹"), ("我的云文指", "我的云文档"),
+        ("VS-CO", "VSCode"), ("VS-co", "VSCode"), ("vs-co", "VSCode"),
+        ("VS扣", "VSCode"), ("vs扣", "VSCode"), ("VS科", "VSCode"), ("VS口", "VSCode"),
+        ("任务管理机", "任务管理器"),
         ("扣扣", "QQ"),
     )
     for bad, good in repls:
         s = s.replace(bad, good)
+    # 常见英文缩写软件名 ASR 字母近音误听（严格整词边界，不误伤长英文词）
+    s = re.sub(r"(?<![A-Za-z])(?:WGS|WBS|WTS|WRS|WPSs)(?![A-Za-z])", "WPS", s, flags=re.I)
     # 语音连说时常在动词后换气导致“打开QQ 打开，网易云音乐”或重复“把电脑的音量，音量调到10%”，自动粘回
     s = re.sub(r"(打开|启动|切到|切换到|关闭|关掉|点击|搜索|把)\s*[，,、。]\s*", r"\1", s)
     s = re.sub(r"(音量|声音|亮度)\s*[，,、。]\s*\1", r"\1", s)
@@ -970,13 +1013,28 @@ def _split_multi_command_clauses(raw: str) -> List[str]:
     # 1) 有空格分隔：例如 “打开QQ 打开网易云音乐” -> “打开QQ｜打开网易云音乐”
     s = re.sub(r"(?<=[^\s｜])\s+(?=(?:帮我|请|再)?(?:打开|启动|切到|切换到|把|调大|调小|静音|暂停|继续|下一首|上一首|搜索|点击|关闭|关掉|随便放|放一首|放首|放歌|播放))", "｜", s)
     # 2) 无空格无标点紧密连说：例如 “打开WPS把电脑音量调到10%” / “打开网易云随便放首歌”
-    #    排除前面紧跟礼貌前缀或动词（帮我/请/给我/麻烦/我要/想/点击/点开/音量/声音/再/并/先/后）的情况，防止误切单句！
+    #    先保护“把/将 + 宾语 + 动作”（如“把文档关掉”“把微信打开”），绝不把把字句从中间切开！
     s = re.sub(
         r"(?<=[^\s｜])(?<!帮我)(?<!给我)(?<!麻烦)(?<!我要)(?<!点击)(?<!点开)(?<!音量)(?<!声音)(?<!随便)(?<![请想先再并就把将去要和跟与也都全])"
-        r"(?=(?:把|将|打开|启动|关闭|关掉|调大|调小|调高|调低|静音|切换到|切到|下一首|上一首|随便放|放一首|放首歌|放歌|播首歌|播放))",
+        r"(?=(?:把|将|调大|调小|调高|调低|静音|切换到|切到|下一首|上一首|随便放|放一首|放首歌|放歌|播首歌|播放))",
         "｜",
         s,
     )
+    # 非“把/将”开头的子句里再切无空格的连续 打开/启动/关闭/关掉（如 “关闭QQ打开微信”）
+    seg_tmp: List[str] = []
+    for seg in s.split("｜"):
+        if re.match(r"^(?:帮我|请|再|并|先)?[把将]", seg.strip()):
+            seg_tmp.append(seg)
+        else:
+            seg_tmp.append(
+                re.sub(
+                    r"(?<=[^\s｜])(?<!帮我)(?<!给我)(?<!麻烦)(?<!我要)(?<!点击)(?<!点开)(?<![请想先再并去要和跟与也都全])"
+                    r"(?=(?:打开|启动|关闭|关掉))",
+                    "｜",
+                    seg,
+                )
+            )
+    s = "｜".join(seg_tmp)
     s = re.sub(r"(?<=.)(?=(?:再打开|再启动|再把|并打开|并把|再去|再关))", "｜", s)
 
     raw_clauses = [c.strip(" ｜，,。！!？?再并先") for c in s.split("｜") if c.strip(" ｜，,。！!？?")]
@@ -1162,16 +1220,18 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
             risk_level="L1",
         )
 
-    # 0.5) 窗口布局管理 (L1)：最大化 / 最小化 / 左右上下分屏 / 居中
+    # 0.5) 窗口布局管理 (L1)：最大化 / 最小化 / 还原 / 缩小 / 左右上下分屏 / 居中
     m_arr = re.search(
-        r"(?:帮我|请)?(?:把)?\s*([^，,。！!？?]{0,14}?)\s*(最大化|最小化|还原窗口|放左边|放左半屏|放左半边|左半屏|左半边|放右边|放右半屏|放右半边|右半屏|右半边|放上半屏|放上半边|放下半屏|放下半边|居中显示)",
+        r"(?:帮我|请)?(?:把)?\s*([^，,。！!？?]{0,20}?)\s*(最大化|最小化|还原窗口|退出全屏|取消最大化|缩小窗口|窗口缩小|页面缩小|缩小一点|变小一点|缩小|放左边|放左半屏|放左半边|左半屏|左半边|放右边|放右半屏|放右半边|右半屏|右半边|放上半屏|放上半边|放下半屏|放下半边|居中显示)",
         raw,
     )
-    if m_arr and "最小化所有" not in raw:
-        tgt_app = (m_arr.group(1) or "").strip(" 把请帮我给我窗口的")
+    if m_arr and "最小化所有" not in raw and "音量" not in raw and "声音" not in raw:
+        tgt_app = (m_arr.group(1) or "").strip(" 把请帮我给我窗口页面软件这个那个的")
         lay_cn = m_arr.group(2)
         lay_map = {
             "最大化": "maximize", "最小化": "minimize", "还原窗口": "restore",
+            "退出全屏": "shrink", "取消最大化": "shrink", "缩小窗口": "shrink",
+            "窗口缩小": "shrink", "页面缩小": "shrink", "缩小一点": "shrink", "变小一点": "shrink", "缩小": "shrink",
             "放左边": "left_half", "放左半屏": "left_half", "放左半边": "left_half", "左半屏": "left_half", "左半边": "left_half",
             "放右边": "right_half", "放右半屏": "right_half", "放右半边": "right_half", "右半屏": "right_half", "右半边": "right_half",
             "放上半屏": "top_half", "放上半边": "top_half", "放下半屏": "bottom_half", "放下半边": "bottom_half",
@@ -1184,13 +1244,15 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
             label_app = f"「{tgt_app}」" if tgt_app else "当前窗口"
             return ControlAction("arrange_window", f"将{label_app}{lay_cn}", {"target": tgt_app, "layout": lay}, risk_level="L1")
 
-    # 0.6) 关闭 / 关掉指定软件窗口 (L2)
+    # 0.6) 关闭 / 关掉 / 退出指定软件窗口或当前文档标签 (L2)
+    if re.search(r"^(?:帮我|请)?(?:把)?(?:这个|当前)?(?:文档|文件|标签页?|页面)(?:也)?(?:关闭|关掉|关了)$", raw):
+        return ControlAction("hotkey", "关闭当前文档标签 (Ctrl+W)", {"keys": ["ctrl", "w"]}, risk_level="L2")
     m_close = (
-        re.search(r"^(?:帮我|请|给我)?(?:关闭|关掉)(?:一下)?\s*([^，,。！!？?]{1,20})$", raw)
-        or re.search(r"^(?:帮我|请)?把\s*([^，,。！!？?]{1,20})\s*(?:关闭|关掉)$", raw)
+        re.search(r"^(?:帮我|请|给我)?(?:关闭|关掉|关了|退出|退掉|退了)(?:一下)?\s*([^，,。！!？?]{1,20})$", raw)
+        or re.search(r"^(?:帮我|请)?(?:把)?\s*([^，,。！!？?]{1,20})\s*(?:也|都)?(?:关闭|关掉|关了|退出|退掉|退了)$", raw)
     )
-    if m_close and "电脑" not in raw and "声音" not in raw and "屏幕" not in raw:
-        tgt_c = (m_close.group(1) or "").strip(" 窗口软件的")
+    if m_close and "电脑" not in raw and "声音" not in raw and "屏幕" not in raw and "登录" not in raw:
+        tgt_c = (m_close.group(1) or "").strip(" 窗口软件的也把请帮我")
         if tgt_c and tgt_c not in ("灯", "空调", "电视", "窗帘", "门"):
             return ControlAction("arrange_window", f"关闭「{tgt_c}」窗口", {"target": tgt_c, "layout": "close"}, risk_level="L2")
 
@@ -1200,7 +1262,7 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
     if any(k in raw for k in ("音量调到最小", "音量最小", "声音调到最小", "音量归零")):
         return ControlAction("set_volume", "将音量调到 0%", {"percent": 0}, risk_level="L1")
     m_vol = re.search(
-        r"(?:音量|声音)(?:调到|调至|设为|设置成|设置为|改到|开到)?\s*(?:百分之)?\s*([0-9]{1,3}|[一二两三四五六七八九十百]{1,4})\s*%?",
+        r"(?:音量|声音)(?:调整到|调节到|调整为|调到|调至|调成|调为|设为|设置成|设置为|改到|改为|开到)?\s*(?:百分之)?\s*([0-9]{1,3}|[一二两三四五六七八九十百]{1,4})\s*%?",
         raw,
     )
     if m_vol:
@@ -1236,7 +1298,7 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
             risk_level="L2",
             track="视觉闭环Agent",
         )
-    if any(k in raw for k in ("回到首页", "返回首页", "回到主页", "返回主页", "回首页", "回主页")):
+    if re.search(r"(?:回到|返回|回).{0,6}(?:首页|主页)", raw):
         return ControlAction(
             "gui_visual_act",
             "回到当前软件首页",
@@ -1258,20 +1320,25 @@ def parse_natural_computer_command(text: str) -> Optional[ControlAction]:
         return ControlAction("scroll", "向上滚动页面", {"delta": 5}, risk_level="L1")
 
     # 3) 打开 / 切换到应用、网址或应用内界面元素 (L1 / L2)
-    # 兼容“打开微信”、“打开QQ不用登录”、“打开第一个Word文档”、“点开左边的云盘”
-    m_open = (
-        re.search(r"(?:帮我|请|给我)?(?:打开|点开|启动|切到|切换到|呼出|唤出)(?:一下)?\s*([^，,。！!？?]{1,28})", raw)
-        or re.search(r"把\s*([^，,。！!？?]{1,20})\s*(?:也)?(?:打开|点开|切到前台|放到前台|显示出来)", raw)
+    # 铁律：先匹配“把 XXX 打开”，再匹配“打开 XXX”（且拒绝从“把...打开...”中间硬截后半截把“但是”当成软件名！）
+    _STOPWORD_TARGETS = {
+        "但是", "不过", "而且", "然后", "并且", "不用", "不要", "如果", "因为", "所以",
+        "一下", "一点", "这个", "那个", "灯", "空调", "电视", "窗帘", "门", "它", "他", "她",
+    }
+    m_ba_open = re.search(r"把\s*([^，,。！!？?]{1,20}?)\s*(?:也|都)?(?:打开|点开|切到前台|放到前台|显示出来)", raw)
+    m_open = m_ba_open or (
+        None if re.search(r"把.+?(?:打开|点开)", raw)
+        else re.search(r"^(?:帮我|请|给我|再|先|然后|那)?(?:打开|点开|启动|切到|切换到|呼出|唤出)(?:一下)?\s*([^，,。！!？?]{1,24})$", raw)
     )
     if m_open:
-        target = m_open.group(1).strip(" ，,。！!？?的也")
-        # 清洗尾部口语限定词（如“打开QQ不用登录” -> target="QQ"，防止误吞成软件名）
-        target = re.sub(r"(?:不用登录|不需要登录|别登录|先别登录|就行|就好了|即可|吧)$", "", target).strip(" ，,。的")
+        target = m_open.group(1).strip(" ，,。！!？?的也把请帮我给我")
+        # 清洗尾部口语限定词（如“打开QQ但不用登录” -> target="QQ"，防止误吞成软件名）
+        target = re.sub(r"(?:但是不用登录|但不用登录|不用登录|不需要登录|别登录|先别登录|就行|就好了|即可|吧)$", "", target).strip(" ，,。的")
         tl = target.lower()
-        # 若目标串中混杂了后续复合动作词（如“网易云随便放首歌”），不强行当单个软件名吞掉后半句
-        if any(bad in tl for bad in ("放歌", "放首歌", "播放", "随便", "点击", "输入", "搜索")):
+        # 若目标串中混杂了后续复合动作词或转折词，交回 LLM 语义规划器，绝不硬猜！
+        if any(bad in tl for bad in ("放歌", "放首歌", "播放", "随便", "点击", "输入", "搜索", "但是", "不过", "不用", "关掉", "关闭", "帮我")):
             return None
-        if target and target not in ("灯", "空调", "电视", "窗帘", "门"):
+        if target and target not in _STOPWORD_TARGETS:
             # 先识别应用内元素（如“第一个Word文档”“今天第一个文件”“左边的云盘”），直通界面视觉+UIA Agent！
             if _is_in_app_ui_target(target):
                 act = ControlAction(
@@ -1431,7 +1498,10 @@ class DualTrackComputerController:
                         prim = next((m for m in mons if m.is_primary), mons[0] if mons else None)
                         if prim:
                             cap_rect = prim.work
-                    pil_full = self.guard.capture_window_pil(cap_rect, max_width=1280)
+                    # 自适应 OCR 分辨率：WPS/办公文档列表用 1600px 保小字零漏行；代码编辑器/常规软件用 1280px 保持 <1s 极速且不吃 CPU！
+                    is_doc_app = target_fg.process_name in ("wps.exe", "wpsoffice.exe", "winword.exe", "et.exe", "wpp.exe", "explorer.exe")
+                    ocr_w = 1600 if is_doc_app else 1280
+                    pil_full = self.guard.capture_window_pil(cap_rect, max_width=ocr_w)
                     if pil_full is None:
                         return
                     cap_win = WindowInfo(
@@ -1439,7 +1509,12 @@ class DualTrackComputerController:
                         pid=target_fg.pid, rect=cap_rect, is_foreground=True, allowed=True,
                     )
                     marks = self._build_prioritized_marks(pil_full, cap_win)
-                    som_jpg = _render_som_and_grid_jpeg(pil_full, cap_rect, marks[:48])
+                    vlm_img = pil_full
+                    if pil_full.width > 1600:
+                        from PIL import Image as _PILImg
+                        nh = max(1, int(pil_full.height * (1600.0 / pil_full.width)))
+                        vlm_img = pil_full.resize((1600, nh), getattr(getattr(_PILImg, "Resampling", _PILImg), "BILINEAR", 2))
+                    som_jpg = _render_som_and_grid_jpeg(vlm_img, cap_rect, marks[:48])
                     b64 = base64.b64encode(som_jpg).decode("ascii")
                     dt_ms = int((time.time() - t0) * 1000)
                     with self._prewarm_lock:
@@ -1722,7 +1797,8 @@ class DualTrackComputerController:
                 ok, msg, trk = self._focus_or_launch(target)
                 dt = int((time.time() - t0) * 1000)
                 if not ok:
-                    if fg and fg.allowed:
+                    # 仅当目标明显是应用内元素（文件/按钮/菜单）才转视觉查找，防止把误听的虚词送去搜索框乱搜！
+                    if fg and fg.allowed and _is_in_app_ui_target(target):
                         self.log(f"[控电脑] 未找到独立软件「{target}」，自动转为整页视觉闭环 Agent 在 [{fg.process_name}] 内查找…")
                         return self._execute_gui_visual_act(f"打开或点击{target}", t0)
                 self.log(f"[控电脑][{trk} {dt}ms] {'✅' if ok else '⚠'} {msg}")
@@ -1760,8 +1836,10 @@ class DualTrackComputerController:
             if action.kind == "arrange_window":
                 target = str(action.params.get("target") or "").strip()
                 layout = str(action.params.get("layout") or "").strip()
-                hwnd, disp_name = self._resolve_target_hwnd(target)
+                hwnd, disp_name = self._resolve_target_hwnd(target, allow_launch=(layout != "close"))
                 if not hwnd:
+                    if layout == "close":
+                        return ControlResult(True, f"「{target or '目标软件'}」已经处于关闭状态", track="Win32窗口布局", risk_level=action.risk_level)
                     return ControlResult(False, f"没找到目标窗口「{target or '当前窗口'}」", track="窗口布局引擎", risk_level=action.risk_level)
                 ok, how = _arrange_hwnd(hwnd, layout)
                 dt = int((time.time() - t0) * 1000)
@@ -1934,7 +2012,12 @@ class DualTrackComputerController:
             ry = (cy - wt) / wh
             is_top_bar = (ry <= 0.16)
             is_left_nav = (rx <= 0.22)
-            is_file_item = bool(re.search(r"(?:\.|[l1i,])(?:d[o0]cx?|x[l1i]sx?|pptx?|pdf)$", n.name.strip().lower()))
+            nl = n.name.strip().lower()
+            is_file_item = (
+                ry >= 0.16 and rx >= 0.12
+                and not nl.startswith(("生成", "新建表格", "导入"))
+                and bool(re.search(r"(?:\.|[l1i,])?(?:d[o0]c[xr]?|d[o0]x|c[o0]{2}x|x[l1i]s[xr]?|pptx?|pdf|txt|md)(?:\s*本地|\s*\(\d+\))?$", nl))
+            )
             if is_top_bar:
                 return (0, cy, cx)
             if is_file_item:
@@ -1996,6 +2079,7 @@ class DualTrackComputerController:
         time.sleep(0.10)
 
         step_history: List[str] = []
+        recent_click_sigs: List[str] = []
         any_action_done = False
 
         for step_idx in range(1, max_steps + 1):
@@ -2030,7 +2114,10 @@ class DualTrackComputerController:
                 cache_tag = f"⚡命中说话预热缓存(省{cached.get('build_ms', 0)}ms)"
             else:
                 t_cap = time.time()
-                pil_full = self.guard.capture_window_pil(cap_rect, max_width=1280)
+                # 自适应 OCR 分辨率：WPS/文件列表用 1600px 保小字清晰；代码编辑器/常规软件用 1280px 极速扫描(<1s)不吃 CPU！
+                is_doc_app = cur_fg.process_name in ("wps.exe", "wpsoffice.exe", "winword.exe", "et.exe", "wpp.exe", "explorer.exe")
+                ocr_w = 1600 if is_doc_app else 1280
+                pil_full = self.guard.capture_window_pil(cap_rect, max_width=ocr_w)
                 if pil_full is None:
                     return ControlResult(False, "截取当前软件整页画面失败", track="视觉闭环Agent", risk_level="L2")
                 cap_win = WindowInfo(
@@ -2045,18 +2132,34 @@ class DualTrackComputerController:
             wl, wt, wr, wb = cap_rect
             ww, wh = max(1, wr - wl), max(1, wb - wt)
             mark_lines = []
+            list_files: List[Tuple[int, UIAControlNode]] = []
+            _ext_re = re.compile(r"(?:\.|[l1i,])?(?:d[o0]c[xr]?|d[o0]x|c[o0]{2}x|x[l1i]s[xr]?|pptx?|pdf|txt|md)(?:\s*本地|\s*\(\d+\))?$")
             for m in marks[:48]:
                 nx = int((m.center[0] - wl) * 1000 / ww)
                 ny = int((m.center[1] - wt) * 1000 / wh)
                 mark_lines.append(f"[{m.idx}] ({m.control_type} x={nx},y={ny}) {m.name}")
+                ml = m.name.strip().lower()
+                if ny >= 160 and nx >= 120 and _ext_re.search(ml) and not ml.startswith(("生成", "新建表格", "导入")):
+                    list_files.append((ny, m))
+            list_files.sort(key=lambda pair: pair[0])
+            file_rank_block = ""
+            if list_files:
+                flines = [f"  第{i}个文件 -> mark_id=[{m.idx}] 「{m.name}」" for i, (_ny, m) in enumerate(list_files, start=1)]
+                file_rank_block = (
+                    "【正文区文件列表（已按画面从上到下精确编号，用户说“第N个文件/文档”时请直接按此表查 mark_id，切勿数错！）】\n"
+                    + "\n".join(flines)
+                    + "\n\n"
+                )
             marks_txt = "\n".join(mark_lines) or "（无文本标号，请直接看图按边缘 0..1000 标尺定位）"
             hist_txt = "\n".join(step_history) if step_history else "（尚未执行任何操作，这是第 1 步观察）"
 
+            win_state_desc = "已最大化" if bool(user32.IsZoomed(cur_fg.hwnd)) else f"普通非最大化窗口({ww}x{wh})"
             prompt = (
                 f"你是一个严谨的 Windows 桌面视觉操作 Agent（第 {step_idx}/{max_steps} 步闭环观察）。\n"
-                f"当前活动窗口：「{cur_fg.title}」（进程 {cur_fg.process_name}）\n"
+                f"当前活动窗口：「{cur_fg.title}」（进程 {cur_fg.process_name}，状态：{win_state_desc}）\n"
                 f"用户的目标指令：「{clean_goal}」（注意自动容错中文语音同音字，如“卧的文档/字的文章=Word文档”）\n\n"
                 f"【已执行的步骤与画面验证结果】\n{hist_txt}\n\n"
+                f"{file_rank_block}"
                 f"【当前整页截图中精确标注的红框元素 [1]..[{min(48, len(marks))}]】\n{marks_txt}\n\n"
                 "请你先认真看截图画面，再决定这一步做什么（严格只输出一个 JSON 对象，不要输出任何额外文字）：\n"
                 "1. 如果你亲眼看到当前截图及历史步骤已经全部达成了用户目标（必须确实执行过动作且全部子目标都已完成；若用户只是问当前界面里有什么内容，第 1 步看清后可直接 done=true 并在 reply 中简明口语回答），输出：\n"
@@ -2214,6 +2317,18 @@ class DualTrackComputerController:
                     continue
                 _bring_hwnd_to_front(cur_fg.hwnd)
                 time.sleep(0.05)
+                # 反振荡熔断：若连续重复点击同一按钮/位置 >=3 次（如反复放大↔缩小），立即停止防止死循环烧 API！
+                clk_sig = f"{cur_fg.process_name}:{clicked_mark_name or f'{cx//40},{cy//40}'}"
+                recent_click_sigs.append(clk_sig)
+                if len(recent_click_sigs) >= 3 and recent_click_sigs[-3:].count(clk_sig) >= 3:
+                    self.log(f"[视觉ReAct][反振荡熔断] 检测到反复点击同一元素「{clicked_mark_name or clk_sig}」，已安全停止")
+                    return ControlResult(
+                        False,
+                        f"检测到反复点击「{clicked_mark_name or '同一位置'}」没有推进，已自动停止",
+                        track="反振荡熔断",
+                        risk_level="L2",
+                        elapsed_ms=int((time.time() - t0) * 1000),
+                    )
                 _click_screen_xy(cx, cy, double=(act_name == "double_click"), right=(act_name == "right_click"))
                 any_action_done = True
             elif act_name == "type_text":
@@ -2314,19 +2429,20 @@ class DualTrackComputerController:
         )
 
     # ---------------- 窗口定位 + Agentic 多步工具规划器 ----------------
-    def _resolve_target_hwnd(self, target: str) -> Tuple[Optional[int], str]:
+    def _resolve_target_hwnd(self, target: str, allow_launch: bool = True) -> Tuple[Optional[int], str]:
         if target:
             kws = _expand_app_keywords(target)
             hit = _find_any_window_matching(kws)
             if hit:
                 return hit[0], hit[2][:20]
-            # 若目标在托盘里还没显式窗口，尝试先唤起一次再找
-            ok, _msg, _trk = self._focus_or_launch(target)
-            if ok:
-                time.sleep(0.35)
-                hit2 = _find_any_window_matching(kws)
-                if hit2:
-                    return hit2[0], hit2[2][:20]
+            # 若目标在托盘里还没显式窗口且允许唤起（关闭操作绝不反向启动！），尝试先唤起一次再找
+            if allow_launch:
+                ok, _msg, _trk = self._focus_or_launch(target)
+                if ok:
+                    time.sleep(0.35)
+                    hit2 = _find_any_window_matching(kws)
+                    if hit2:
+                        return hit2[0], hit2[2][:20]
             return None, target
         fg = self.guard.get_foreground_window()
         if fg:
@@ -2355,21 +2471,21 @@ class DualTrackComputerController:
             "判断用户是否要操控电脑，并只输出一个 JSON 对象，不要输出任何额外文字！\n"
             f"当前显示器：{mon_desc}\n"
             f"当前可见窗口：{win_desc}\n"
-            "可用工具 kind 与 params（铁律：打开已安装桌面软件如微信/QQ/网易云音乐/Steam/VS Code 必须用 focus_or_launch，绝不能用 open_url 打开官网！）：\n"
-            '1. focus_or_launch: {"target":"微信"}（打开/启动/切到前台任意桌面软件）\n'
+            "可用工具 kind 与 params（铁律：打开已安装桌面软件如微信/QQ/网易云音乐/Steam/VSCode 必须用 focus_or_launch，绝不能用 open_url 打开官网！target 只填干净软件名如\"WPS\"/\"QQ\"/\"微信\"/\"VSCode\"，不要带.exe）：\n"
+            '1. focus_or_launch: {"target":"微信"}（打开/启动/切到前台任意桌面软件；若用户说“打开QQ不用登录”，只需生成 focus_or_launch("QQ") 即可，不要点登录！）\n'
             '2. move_window_monitor: {"target":"微信","destination":"primary|secondary|portrait|landscape|left|right|other","snap":"|left_half|right_half|top_half|bottom_half|maximize"}（用户提到“右半屏/左半屏/最大化”时 snap 必须填对应英文值！）\n'
-            '3. arrange_window: {"target":"微信","layout":"maximize|minimize|restore|left_half|right_half|top_half|bottom_half|center|close"}\n'
+            '3. arrange_window: {"target":"微信","layout":"maximize|minimize|restore|shrink|left_half|right_half|top_half|bottom_half|center|close"}（“缩小窗口/缩小页面/取消最大化”用 shrink；“关闭/关掉/退出软件”用 close）\n'
             '4. open_url: {"url":"https://..."}（仅用于明确打开网页或搜索，不用于打开本地软件）\n'
-            '5. gui_visual_act: {"instruction":"打开第一个Word文档"}（在当前打开的软件界面内部看图查找并点击文档/文件/菜单/列表项/视频/聊天对象！）\n'
+            '5. gui_visual_act: {"instruction":"回到首页"}（在当前打开的软件界面内部看图操作：回到首页/打开第N个文件/点击云文档/随便放首歌/回答界面里有什么文件！）\n'
             '6. click_uia: {"target_name":"按钮文字"}\n'
             '7. type_text: {"text":"要输入的文字"}\n'
-            '8. hotkey: {"keys":["ctrl","c"]}\n'
-            '9. set_volume: {"percent":10}（精确设置音量 0~100%，如“调到10%”填 10，“调到最大”填 100）\n'
+            '8. hotkey: {"keys":["ctrl","w"]}\n'
+            '9. set_volume: {"percent":10}（精确设置音量 0~100%，如“调到5%”填 5，“调到最大”填 100）\n'
             '10. media: {"key":"vol_up|vol_down|vol_mute|media_play_pause|media_next|media_prev","repeat":4}\n'
             '11. scroll: {"delta":-5}\n'
             '12. wait: {"ms":500}\n'
             '如果这不是电脑操作指令（只是普通聊天），输出：{"is_pc_action": false, "actions": []}\n'
-            '如果是电脑操作指令，最多输出 5 步：{"is_pc_action": true, "actions": [{"kind":"...","summary":"简短中文动作描述","params":{...}}]}'
+            '如果是电脑操作指令，按用户要求的先后顺序输出所有步骤（最多 8 步，自动忽略口误重复词）：{"is_pc_action": true, "actions": [{"kind":"...","summary":"简短中文动作描述","params":{...}}]}'
         )
         body = {
             "model": model,
@@ -2377,7 +2493,7 @@ class DualTrackComputerController:
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": _fix_asr_pc_homophones(user_text)},
             ],
-            "max_tokens": 260,
+            "max_tokens": 420,
             "temperature": 0.0,
         }
         if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
@@ -2405,7 +2521,7 @@ class DualTrackComputerController:
                 "set_volume", "media", "scroll", "wait",
             }
             actions: List[ControlAction] = []
-            for item in (obj.get("actions") or [])[:5]:
+            for item in (obj.get("actions") or [])[:8]:
                 k = str(item.get("kind") or "").strip()
                 if k not in valid_kinds:
                     continue
@@ -2438,8 +2554,15 @@ class DualTrackComputerController:
         clean = _fix_asr_pc_homophones(user_text)
         fg = self.guard.get_foreground_window()
 
-        # Stage A: 优先拆句混合快轨（可把“视觉1步 + 多个50ms软件秒开 + 1%精准音量”无缝串联！）
-        fast_steps, all_matched = parse_multi_computer_commands(clean)
+        # 复杂长口语（含转折/限定修饰如“但是/不过/不用/不要”且字数偏长）直接交给语义规划器，
+        # 绝不用正则硬猜大段自然口语，避免出现把“但是”误当成软件名这类低级失误！
+        is_complex_spoken = (
+            len(clean) > 18
+            and any(k in clean for k in ("但是", "不过", "不要", "先别", "顺便", "帮我把"))
+        )
+
+        # Stage A: 简洁清晰指令 -> 0ms 混合快轨（仅当所有子句 100% 干净命中时直通）
+        fast_steps, all_matched = ([], False) if is_complex_spoken else parse_multi_computer_commands(clean)
         if fast_steps and all_matched:
             if len(fast_steps) == 1:
                 return self.execute_action(fast_steps[0], allow_override_enable=allow_override_enable)
@@ -2501,25 +2624,42 @@ class DualTrackComputerController:
                 msgs.append(res.message)
             if not res.ok:
                 all_ok = False
-            # 优雅从容的一步一步操作节奏；若刚启动软件且下一步要看界面点选，智能轮询等待主窗口渲染完成（最多 3.5s）
+            # 优雅从容、一步一步紧随其后的“管家仪式感”操作节奏：
             if idx + 1 < len(steps) and act.kind != "wait":
                 nxt = steps[idx + 1]
-                if act.kind in ("focus_or_launch", "open_app") and nxt.kind in ("gui_visual_act", "click_uia", "type_text"):
+                if act.kind in ("focus_or_launch", "open_app"):
                     tgt_kws = _expand_app_keywords(str(act.params.get("target") or act.summary or ""))
-                    deadline = time.time() + 3.5
-                    time.sleep(1.0)
-                    while time.time() < deadline:
-                        fg_now = self.guard.get_foreground_window()
-                        if fg_now:
-                            fw = fg_now.rect[2] - fg_now.rect[0]
-                            fh = fg_now.rect[3] - fg_now.rect[1]
-                            pstem = fg_now.process_name[:-4] if fg_now.process_name.endswith(".exe") else fg_now.process_name
-                            if fw >= 450 and fh >= 320 and (not tgt_kws or any(k and (k in pstem or k in fg_now.title.lower()) for k in tgt_kws)):
-                                time.sleep(0.55)  # 留 0.55s 给主界面内容绘制完毕
-                                break
-                        time.sleep(0.3)
+                    if nxt.kind in ("gui_visual_act", "click_uia", "type_text"):
+                        # 下一步要看界面点选：轮询等主窗口完整渲染（最多 3.5s）
+                        deadline = time.time() + 3.5
+                        time.sleep(1.0)
+                        while time.time() < deadline:
+                            fg_now = self.guard.get_foreground_window()
+                            if fg_now:
+                                fw = fg_now.rect[2] - fg_now.rect[0]
+                                fh = fg_now.rect[3] - fg_now.rect[1]
+                                pstem = fg_now.process_name[:-4] if fg_now.process_name.endswith(".exe") else fg_now.process_name
+                                if fw >= 450 and fh >= 320 and (not tgt_kws or any(k and (k in pstem or k in fg_now.title.lower()) for k in tgt_kws)):
+                                    time.sleep(0.55)
+                                    break
+                            time.sleep(0.3)
+                    else:
+                        # 连续打开/切换多个软件：等当前软件真正在屏幕现身站稳后再唤出下一个，绝不两个同时糊在一起！
+                        if "切前台" in (res.track or ""):
+                            time.sleep(0.85)
+                        else:
+                            deadline = time.time() + 2.4
+                            time.sleep(0.55)
+                            while time.time() < deadline:
+                                fg_now = self.guard.get_foreground_window()
+                                if fg_now:
+                                    pstem = fg_now.process_name[:-4] if fg_now.process_name.endswith(".exe") else fg_now.process_name
+                                    if not tgt_kws or any(k and (k in pstem or k in fg_now.title.lower()) for k in tgt_kws):
+                                        break
+                                time.sleep(0.2)
+                            time.sleep(0.65)
                 else:
-                    time.sleep(0.65)
+                    time.sleep(0.75)
 
         dt = int((time.time() - t0) * 1000)
         summary = "，".join(m for m in msgs if m) or "已全部执行完成"
