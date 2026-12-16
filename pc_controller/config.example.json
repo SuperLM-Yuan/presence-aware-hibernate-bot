@@ -46,5 +46,14 @@
   "computer_gpu_ocr": false,
   "computer_local_vlm_enabled": false,
   "computer_local_vlm_model": "",
-  "computer_visual_max_steps": 12
+  "computer_visual_max_steps": 12,
+  "ambient_observe_enabled": false,
+  "ambient_interval_sec": 5,
+  "ambient_auto_memory": true,
+  "ambient_reminder_mode": "confirm",
+  "ambient_voice_nudge": false,
+  "ambient_vision_mode": "ocr_text",
+  "ambient_ai_preset": "",
+  "ambient_ai_model": "",
+  "ambient_ai_api_key": ""
 }

@@ -474,6 +474,8 @@ class _RobotVoiceConn:
         self.last_rx_t = 0.0
         self.in_speech = False
         self.last_mic_rx_t = 0.0
+        self.is_sending_tts = False
+        self.tts_busy_until = 0.0
 
     def close(self):
         s = self.sock
@@ -549,6 +551,8 @@ class AiVoiceGateway:
 
         self._history = []      # 共享对话上下文
         self._last_chat_t = 0.0
+        self._recent_proactive_ctx = ""   # 最近一次主动轻声提示的隐式完整详情（防旁人听到，供用户追问“几点/哪个群”时展开）
+        self._recent_proactive_ts = 0.0
         self._tts_cache = {}    # (voice, text) -> (pcm_bytes, audio_dur)（声纹引导等固定短语 0ms 零等待播报）
         self._followup_until = {}  # ip -> timestamp
         self._busy = False
@@ -566,12 +570,15 @@ class AiVoiceGateway:
         self.memory_store = None
         self.screen_guard = None
         self.computer_ctrl = None
+        self.ambient_observer = None
         self.on_memory_changed = lambda: None
 
-    def attach_v2_brain(self, memory_store=None, screen_guard=None, computer_ctrl=None, on_memory_changed=None):
+    def attach_v2_brain(self, memory_store=None, screen_guard=None, computer_ctrl=None, on_memory_changed=None, ambient_observer=None):
         self.memory_store = memory_store
         self.screen_guard = screen_guard
         self.computer_ctrl = computer_ctrl
+        if ambient_observer is not None:
+            self.ambient_observer = ambient_observer
         if self.computer_ctrl is not None:
             def _keepalive_board():
                 with self._conns_lock:
@@ -594,6 +601,42 @@ class AiVoiceGateway:
         else:
             self.log(f"[定时提醒] 机器人暂未同网在线，已在电脑端提示：{text}")
 
+    def speak_proactive(
+        self,
+        text: str,
+        *,
+        context_note: str = "",
+        icon: str = "✨",
+        open_followup_sec: float = 30.0,
+    ):
+        """主动隐私轻声提示（环境读屏发现新日程 / 回座简报等）：
+        - 不加“时间到啦”前缀，只说出保护隐私的温和引子；
+        - 将完整细节写入隐式上下文 _recent_proactive_ctx，并开启连续追问窗口，
+          方便用户立刻自然追问“哦？几点呀？哪个群发的消息？”。
+        """
+        spoken = (text or "").strip()
+        if not spoken:
+            return
+        self.on_chat("ai", f"{icon} {spoken}")
+        now = time.time()
+        self._last_chat_t = now
+        self._history.append({"role": "assistant", "content": spoken})
+        if len(self._history) > 12:
+            self._history = self._history[-12:]
+        if context_note and context_note.strip():
+            self._recent_proactive_ctx = context_note.strip()
+            self._recent_proactive_ts = now
+
+        cfg = self.get_cfg()
+        c = self._get_conn("")
+        if c and c.connected:
+            self._enqueue_tts(c.ip, spoken, cfg, post_state=AI_ST_IDLE)
+            if open_followup_sec > 0:
+                self.attention.mark_replied(c.ip)
+                self._followup_until[c.ip] = now + float(open_followup_sec)
+        else:
+            self.log(f"[主动提示] 机器人暂未同网在线，已在电脑端提示：{spoken}")
+
     def update_gaze_from_heartbeat(self, ip: str, look_now: int, look_peak: int, face_cnt: int, face_area: int):
         self.attention.update_heartbeat_gaze(ip, look_now, look_peak, face_cnt, face_area)
 
@@ -611,6 +654,16 @@ class AiVoiceGateway:
         with self._conns_lock:
             c = self._conns.get(ip)
         return bool(c and c.connected and c.last_rx_t > 0 and (time.time() - c.last_rx_t) <= max_age)
+
+    def abort_pending_dialog(self):
+        """进入声纹录入或用户主动打断时，立刻作废并清空旧对话/播报队列，防止录入前延迟的旧回复抢话。"""
+        self._turn_gen += 1
+        for q in (self._audio_q, self._tts_q):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
 
     def prewarm_enroll_tts(self):
         """打开声纹向导时后台预合成 3 条极简语音提示，让第 1→2→3 句切换 0 秒等待。"""
@@ -1117,8 +1170,25 @@ class AiVoiceGateway:
                 return jpg
         return b""
 
-    def request_live_frame(self, timeout=1.8, target_ip: str = "") -> bytes:
-        """供“摄像头实时画面”页低开销拉流使用：非阻塞抢锁，绝不干扰 AI 识图抓拍与语音通道。"""
+    def is_live_frame_yielding(self, target_ip: str = "") -> str:
+        """判断当前是否应让路给语音/TTS/抓拍，避免在说话或播报时向 ESP32-S3 Core0 并发发送 PKT_SNAP_REQ。"""
+        c = self._get_conn(target_ip)
+        if not c or not c.connected:
+            return "disconnected"
+        now = time.time()
+        # 兜底清理超过 1.8s 未收到 PCM 的残留 in_speech 状态
+        if c.in_speech and (now - c.last_mic_rx_t) > 1.8:
+            c.in_speech = False
+        if c.in_speech or (now - c.last_mic_rx_t) < 0.85:
+            return "speaking"
+        if c.is_sending_tts or now < c.tts_busy_until:
+            return "tts"
+        return ""
+
+    def request_live_frame(self, timeout=2.0, target_ip: str = "") -> bytes:
+        """供“摄像头实时画面”页低开销拉流使用：说话/TTS 时自动避让，非阻塞抢锁，绝不干扰语音通道。"""
+        if self.is_live_frame_yielding(target_ip):
+            return b""
         c = self._get_conn(target_ip)
         if not c or not c.connected:
             return b""
@@ -1309,6 +1379,13 @@ class AiVoiceGateway:
                     sys_prompt = sys_prompt + "\n\n" + mem_ctx
             except Exception:
                 pass
+        if self._recent_proactive_ctx and (time.time() - self._recent_proactive_ts) <= 300.0:
+            sys_prompt = (
+                sys_prompt
+                + "\n\n【你刚才主动轻声提示用户的隐藏详情（为保护隐私防止旁人听到，刚才没直接念细节；"
+                "如果用户现在追问“几点/哪个群/谁发的/什么事/具体内容/帮我确认”，请直接用下面事实自然简短地回答；如果用户在聊别的话题请忽略）】\n"
+                + self._recent_proactive_ctx
+            )
         if extra_system:
             sys_prompt = sys_prompt + "\n\n" + extra_system
         messages = [{"role": "system", "content": sys_prompt}]
@@ -1434,38 +1511,43 @@ class AiVoiceGateway:
             if len(spoken) <= 18 and len(self._tts_cache) < 24:
                 self._tts_cache[cache_key] = (pcm, audio_dur, used_lbl)
 
-        # 云端合成期间用户如果已经说了更新的话，直接丢弃这条旧音频，绝不慢两拍补播！
-        if gen and gen < self._turn_gen and not self.voiceprint.is_enrolling():
-            self.log(f"[TTS][{c.name}] 合成期间已有更新对话（gen={gen} < {self._turn_gen}），跳过过时播报")
+        # 云端合成期间用户如果已经说了更新的话，或刚切入声纹录入向导作废了旧轮次，直接丢弃旧音频！
+        if gen and gen < self._turn_gen:
+            self.log(f"[TTS][{c.name}] 合成期间已有更新对话或已进入声纹录入（gen={gen} < {self._turn_gen}），跳过过时播报")
             return
 
         audio_dur = len(pcm) / 32000.0
-        c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=4.0)
-        chunk_size = 4096  # 128ms @ 16kHz 16-bit mono，全速灌入板端 384KB(12秒) PSRAM 播放缓冲，彻底杜绝 Wi-Fi 抖动跳音/电音！
-        sent_bytes = 0
-        broken = False
-        t_start = time.time()
-        for offset in range(0, len(pcm), chunk_size):
-            if not c.connected or c.stop_flag:
-                broken = True
-                break
-            block = pcm[offset:offset + chunk_size]
-            if not c.send_packet(PKT_SPK_PCM, block, send_timeout=6.0):
-                broken = True
-                break
-            sent_bytes += len(block)
-            # 板端有 12 秒 PSRAM 抗抖动缓冲：10 秒以内的常规回复 0 限速瞬间传完，仅超长播报(>8s)轻度节流防满环
-            ahead = sent_bytes / 32000.0 - (time.time() - t_start)
-            if ahead > 8.0:
-                time.sleep(ahead - 8.0)
-        tx_dt = time.time() - t_start
-        self.log(f"[TTS][{c.name}] 已无损灌入 {sent_bytes / 32000:.1f}s 语音到板端 PSRAM 缓冲 (耗时 {tx_dt:.2f}s)")
-        if broken:
-            self.log(f"[TTS][{c.name}] 下发中断，主动断开重连以复位播放状态")
-            c.close()
-            return
-        c.send_packet(PKT_SPK_END, b"", send_timeout=4.0)
-        c.send_packet(PKT_AI_STATE, bytes([post_state]), send_timeout=3.0)
+        c.is_sending_tts = True
+        c.tts_busy_until = time.time() + audio_dur + 0.5
+        try:
+            c.send_packet(PKT_AI_STATE, bytes([AI_ST_SPEAKING]), send_timeout=4.0)
+            chunk_size = 4096  # 128ms @ 16kHz 16-bit mono，全速灌入板端 384KB(12秒) PSRAM 播放缓冲，彻底杜绝 Wi-Fi 抖动跳音/电音！
+            sent_bytes = 0
+            broken = False
+            t_start = time.time()
+            for offset in range(0, len(pcm), chunk_size):
+                if not c.connected or c.stop_flag:
+                    broken = True
+                    break
+                block = pcm[offset:offset + chunk_size]
+                if not c.send_packet(PKT_SPK_PCM, block, send_timeout=6.0):
+                    broken = True
+                    break
+                sent_bytes += len(block)
+                # 板端有 12 秒 PSRAM 抗抖动缓冲：10 秒以内的常规回复 0 限速瞬间传完，仅超长播报(>8s)轻度节流防满环
+                ahead = sent_bytes / 32000.0 - (time.time() - t_start)
+                if ahead > 8.0:
+                    time.sleep(ahead - 8.0)
+            tx_dt = time.time() - t_start
+            self.log(f"[TTS][{c.name}] 已无损灌入 {sent_bytes / 32000:.1f}s 语音到板端 PSRAM 缓冲 (耗时 {tx_dt:.2f}s)")
+            if broken:
+                self.log(f"[TTS][{c.name}] 下发中断，主动断开重连以复位播放状态")
+                c.close()
+                return
+            c.send_packet(PKT_SPK_END, b"", send_timeout=4.0)
+            c.send_packet(PKT_AI_STATE, bytes([post_state]), send_timeout=3.0)
+        finally:
+            c.is_sending_tts = False
         # 等待板端从 PSRAM 播完实际时长再释放 TTS 队列（声纹向导期严格等完；日常对话若有更新轮次则提前释放）
         rem_play = audio_dur + 0.25 - (time.time() - t_start)
         if rem_play > 0:
@@ -1534,15 +1616,19 @@ class AiVoiceGateway:
         return g2 if g2.best_look >= g1.best_look else g1
 
     def _coalesce_utterance(self, first_text: str, ip: str, name: str,
-                            first_pcm: bytes, first_gaze, cfg: dict):
+                            first_pcm: bytes, first_gaze, cfg: dict,
+                            vp_strict: bool = False, vp_thr: float = 0.48):
         """话痨多句聚合（Turn-End Debounce）：
         用户连续说多句话时，不急着抢话、也不丢弃前几句；等用户自然停顿后，
         将所有有效分句按顺序拼接为一轮完整发言，统一总结回复！
+        若开启了主人声纹识别，会对每一段续听实时做 ~15ms 声纹校验，彻底剔除旁边手机视频/旁人插话，
+        绝不让背景视频无限拖住停顿计时导致不回复！
         """
         texts = [first_text.strip()]
         pcm_chunks = [first_pcm]
         best_gaze = first_gaze
         asr_model = cfg.get("asr_model", "base")
+        check_vp = bool(vp_strict and self.voiceprint.is_enrolled())
 
         # 快捷控电脑单句指令（如“打开微信”“打开第一个Word文档”“回到WPS首页”）且未以未说完连词结尾 -> 仅等 0.35s 快速响应！
         # 正常聊天/倾诉 -> 等待 1.35s 停顿窗，期间只要用户继续开口就自动延长合并！
@@ -1562,12 +1648,16 @@ class AiVoiceGateway:
 
         quiet_window = 0.35 if is_quick_cmd else 1.35
         max_segs = 6
-        turn_deadline = time.time() + 20.0
+        turn_deadline = time.time() + 16.0
         last_activity = time.time()
+        last_owner_activity = time.time()
+        saw_non_owner_bg = False
 
         while self.running and len(texts) < max_segs and time.time() < turn_deadline:
-            # 1) 优先消费队列里已经到达的同设备后续语音段（不丢弃，全部识别合并！）
-            got_more = False
+            if self.voiceprint.is_enrolling():
+                return "", b"", best_gaze, 0
+
+            # 1) 优先消费队列里已经到达的同设备后续语音段
             try:
                 nxt = self._audio_q.get_nowait()
             except queue.Empty:
@@ -1582,7 +1672,14 @@ class AiVoiceGateway:
                     except queue.Full:
                         pass
                 else:
-                    got_more = True
+                    # 开启主人声纹时：先跑 ~15ms CAM++ 校验！非主人视频/旁人声音直接踢掉，绝不合并、绝不重置倒计时！
+                    if check_vp:
+                        vp_sub = self.voiceprint.verify(n_pcm, threshold=vp_thr)
+                        if vp_sub.enrolled and (vp_sub.verdict == "OTHER" or vp_sub.score < vp_thr):
+                            saw_non_owner_bg = True
+                            self.log(f"[声纹续听过滤][{n_name}] 忽略旁人/视频插话 (相似度 {vp_sub.score:.2f} < {vp_thr:.2f})")
+                            continue
+
                     best_gaze = self._merge_gaze(best_gaze, n_gaze)
                     t0 = time.time()
                     t_sub = self._transcribe_pcm(n_pcm, asr_model)
@@ -1593,20 +1690,24 @@ class AiVoiceGateway:
                         texts.append(t_sub.strip())
                         if sum(len(x) for x in pcm_chunks) < 16000 * 2 * 10:
                             pcm_chunks.append(n_pcm)
-                        quiet_window = 1.35  # 确认用户在连说，切回完整停顿窗
+                        quiet_window = 1.35  # 确认主人在连说，切回完整停顿窗
                         last_activity = time.time()
+                        last_owner_activity = last_activity
+                        saw_non_owner_bg = False
                     else:
                         self.log(f"[ASR][{n_name}] ({dt_sub:.1f}s) 忽略续听杂音/幻觉")
                     continue
 
-            # 2) 板端麦克风此刻正在持续收音（用户正说到下一句！）-> 耐心等说完再切
+            # 2) 板端麦克风此刻正在持续收音：
+            #    若旁边有手机视频一直在响，绝不能让它无限把 last_activity 续命导致主人说完还不回复！
             if self._is_conn_speaking(ip):
-                last_activity = time.time()
-                quiet_window = 1.35
-                time.sleep(0.06)
-                continue
+                max_hold = 1.2 if saw_non_owner_bg else (3.5 if check_vp else 8.0)
+                if (time.time() - last_owner_activity) < max_hold:
+                    last_activity = time.time()
+                    time.sleep(0.06)
+                    continue
 
-            # 3) 安静时长达到停顿窗口 -> 结束本轮收集
+            # 3) 安静时长达到停顿窗口（或背景非主人噪声持续超限）-> 立刻结束收集并回复主人！
             if (time.time() - last_activity) >= quiet_window:
                 break
             time.sleep(0.06)
@@ -1678,6 +1779,17 @@ class AiVoiceGateway:
                         self.log(f"[声纹] 样本未采纳: {info.get('reason')}")
                     continue
 
+                # 声纹前置门控 (~15ms)：若已开启“仅认主人声纹”且已录入，先校验首句是不是主人！
+                # 旁人说话 / 旁边手机放视频直接秒丢，绝不浪费 Whisper 识别，更绝不进入多句续听卡住主人对话！
+                vp_enabled = bool(cfg.get("vp_strict_owner", False))
+                vp_thr = float(cfg.get("vp_threshold", 0.48))
+                vp_pre = None
+                if vp_enabled and self.voiceprint.is_enrolled():
+                    vp_pre = self.voiceprint.verify(pcm_bytes, threshold=vp_thr)
+                    if vp_pre.enrolled and (vp_pre.verdict == "OTHER" or vp_pre.score < vp_thr):
+                        self.log(f"[声纹预拦截][{name}] 忽略旁人/视频声音 (相似度 {vp_pre.score:.2f} < {vp_thr:.2f}，跳过识别与续听)")
+                        continue
+
                 t0 = time.time()
                 text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
                 dt = time.time() - t0
@@ -1693,10 +1805,13 @@ class AiVoiceGateway:
                     self.log(f"[ASR][{name}] 忽略疑似 Whisper 幻觉: {text}")
                     continue
 
-                # 话痨多句聚合：等用户说完并自然停顿，再将连续多句话合并为一轮统一总结回复
+                # 话痨多句聚合：等主人说完并自然停顿；续听期同步用主人声纹过滤旁人/视频插话
                 text, pcm_bytes, gaze_snap, seg_cnt = self._coalesce_utterance(
-                    text, ip, name, pcm_bytes, gaze_snap, cfg
+                    text, ip, name, pcm_bytes, gaze_snap, cfg,
+                    vp_strict=vp_enabled, vp_thr=vp_thr,
                 )
+                if not text or self.voiceprint.is_enrolling():
+                    continue
                 multi_hint = (
                     f"【多句统一回复提示】主人刚刚一口气连续说了 {seg_cnt} 句话，请你完整理解所有要点，"
                     "用自然亲切的一段话（不超过60字）做一次整体回应与总结，不要遗漏重点。"
@@ -1704,15 +1819,18 @@ class AiVoiceGateway:
                 )
 
                 dialog_mode = str(cfg.get("dialog_mode") or ("free_talk" if cfg.get("free_talk") else "wake_word"))
-                vp_enabled = bool(cfg.get("vp_strict_owner", False))
                 strict_owner = vp_enabled
                 allow_clarify = bool(cfg.get("allow_clarify", True))
                 gaze_boost = bool(cfg.get("gaze_boost", True))
 
-                # 声纹比对 (~15-30ms)：仅当用户勾选开启“启用主人声纹识别”时才执行，关闭则彻底跳过不拦截！
-                vp_thr = float(cfg.get("vp_threshold", 0.48))
+                # 声纹结果复用（首句单段已验过直接复用；多段合并仅含主人有效段，重验取更高分防静音稀释）
                 if vp_enabled:
-                    vp_res = self.voiceprint.verify(pcm_bytes, threshold=vp_thr)
+                    if vp_pre is not None and seg_cnt == 1:
+                        vp_res = vp_pre
+                    else:
+                        vp_res = self.voiceprint.verify(pcm_bytes, threshold=vp_thr)
+                        if vp_pre is not None and vp_pre.score > vp_res.score:
+                            vp_res = vp_pre
                 else:
                     from voiceprint import VoiceprintResult
                     vp_res = VoiceprintResult(
@@ -1799,6 +1917,8 @@ class AiVoiceGateway:
                             extra_system=judge_sys,
                             save_history=False,
                         )
+                        if self.voiceprint.is_enrolling():
+                            continue
                         verdict, body = parse_multimodal_llm_output(raw_out)
                         dt_llm = time.time() - t_llm
                         att_payload["decision"] = verdict
@@ -1940,7 +2060,32 @@ class AiVoiceGateway:
             except Exception as e:
                 self.log(f"[控电脑] 执行异常: {e}")
 
-        # 3) 授权读屏问答（用户明确问电脑屏幕/当前界面/文件夹内容或消息汇总，直接带截图看清页面！）
+        # 3) 环境读屏主动分析沉淀（“分析当前文档/提取日程/记下屏幕要点”）
+        ambient_kw = (
+            "分析屏幕", "分析这个文档", "分析当前文档", "分析一下文档", "分析一下消息",
+            "提取日程", "提取待办", "记住屏幕上", "记到星图", "存到记忆", "扫一下屏幕",
+        )
+        if self.ambient_observer is not None and any(k in (query or "") for k in ambient_kw):
+            r = self.ambient_observer.analyze_now()
+            if not r.get("ok"):
+                return True, False, str(r.get("error") or "当前窗口未授权或无内容"), "", b""
+            if r.get("skipped") or not r.get("worth", True):
+                return True, True, f"我看了下当前页面，暂时没发现需要专门记进星图的新要点或日程。", "", b""
+            m_cnt = len(r.get("memories") or [])
+            p_cnt = len(r.get("proposals") or [])
+            a_cnt = len(r.get("auto_reminders") or [])
+            parts = []
+            if m_cnt:
+                parts.append(f"已经把 {m_cnt} 条要点存进记忆星图")
+            if p_cnt:
+                parts.append(f"发现了 {p_cnt} 条新日程放到待确认箱里了")
+            if a_cnt:
+                parts.append(f"自动设好了 {a_cnt} 条定时提醒")
+            summary = r.get("summary") or ""
+            msg = f"看完了{r.get('app', '当前窗口')}，{summary + '。' if summary else ''}{'，'.join(parts) if parts else '暂时没有需要记录的新事项'}。"
+            return True, True, msg, "", b""
+
+        # 4) 授权读屏问答（用户明确问电脑屏幕/当前界面/文件夹内容或消息汇总，直接带截图看清页面！）
         screen_kw = (
             "看看我屏幕", "看我屏幕", "读一下屏幕", "屏幕上", "电脑屏幕", "总结一下消息", "汇总一下消息", "当前窗口",
             "这里面有什么", "里面有什么", "里面都有什么", "有哪些文件", "有什么文件", "画面上有", "页面上有", "界面上有",
@@ -2006,6 +2151,8 @@ class AiVoiceGateway:
         t0 = time.time()
         reply = self._call_llm(query, jpg_bytes, cfg, extra_system=combined_sys)
         dt = time.time() - t0
+        if self.voiceprint.is_enrolling():
+            return
         self.log(f"[AI]{prefix}({dt:.1f}s) 回复: {reply}")
         self.on_chat("ai", f"{prefix}{reply}")
 

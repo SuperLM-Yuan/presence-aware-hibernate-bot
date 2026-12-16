@@ -16,6 +16,7 @@
     selectedMemId: null,
     pendingConfirmId: "",
     camActive: false,
+    camImgBusy: false,
   };
 
   async function apiGet(path) {
@@ -74,10 +75,18 @@
     pc: "读屏与控电脑",
   };
   function switchTab(tab) {
+    const prevTab = S.activeTab;
     S.activeTab = tab;
     $("page-title").textContent = TAB_TITLES[tab] || "Lumo";
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+    // 离开摄像头页时自动暂停拉流，避免后台持续占用 ESP32-S3 Wi-Fi/CPU 资源
+    if (prevTab === "camera" && tab !== "camera" && S.camActive) {
+      S.camActive = false;
+      $("btn-cam-toggle").textContent = "开启实时画面";
+      $("cam-fps-pill").textContent = "IDLE · 0 FPS";
+      apiPost("/api/camera/stream", { enabled: false }).catch(() => {});
+    }
     if (tab === "memory") loadMemory();
     if (tab === "pc") { loadWindows(); probeGpu(); }
   }
@@ -195,6 +204,16 @@
     selPreset.innerHTML = meta.ai_presets.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
     selPreset.value = cfg.ai_preset || meta.ai_presets[0]?.name || "";
     syncAiPresetModels(selPreset.value, false);
+
+    // 同步环境读屏独立分析服务商下拉框（首项固定为“跟随主聊天模型”）
+    const selAmb = $("sel-amb-preset");
+    if (selAmb) {
+      selAmb.innerHTML = `<option value="">跟随主聊天模型（默认）</option>` +
+        meta.ai_presets.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+      selAmb.value = cfg.ambient_ai_preset || "";
+    }
+    if ($("in-amb-model")) $("in-amb-model").value = cfg.ambient_ai_model || "";
+    if ($("in-amb-key")) $("in-amb-key").value = cfg.ambient_ai_api_key || "";
     $("in-ai-model").value = cfg.ai_model || "";
     $("in-ai-key").value = cfg.ai_api_key || "";
     $("in-adv-ai-url").value = cfg.ai_base_url || "";
@@ -240,6 +259,11 @@
     // Topbar & devices
     $("presence-pill").textContent = st.presence_text || "等待设备连接...";
     $("top-ai-state").textContent = st.ai_connected ? "已就绪" : "待机";
+    const initGaze = st.gaze_now ?? st.attention?.look_now ?? 0;
+    $("top-gaze").textContent = `${initGaze}%`;
+    if (st.attention && (st.attention.reason || st.attention.look_peak)) {
+      $("att-strip").textContent = `实时注视: ${st.attention.look_now ?? initGaze}% (峰值 ${st.attention.look_peak ?? 0}%) · ${st.attention.reason || "在线感知中"}`;
+    }
     $("ai-gw-sub").textContent = st.ai_status_text || "等待设备连入语音视觉通道...";
     $("lbl-usb-port").textContent = st.usb_port || "AUTO";
     renderDevices(st.devices);
@@ -272,8 +296,11 @@
 
     if (S.meta) populateAiMeta(S.meta, c);
 
-    // Snapshot
+    // Snapshot & Camera state
     if (st.snapshot_b64) renderSnapshot(st.snapshot_b64, st.snapshot_ts);
+    S.camActive = !!st.cam_running;
+    $("btn-cam-toggle").textContent = S.camActive ? "停止实时画面" : "开启实时画面";
+    if (!S.camActive) $("cam-fps-pill").textContent = "IDLE · 0 FPS";
 
     // PC & Accel
     $("chk-screen-read").checked = !!c.screen_read_enabled;
@@ -286,6 +313,18 @@
     $("in-max-steps").value = c.computer_visual_max_steps ?? 12;
     $("in-wl").value = (st.screen_whitelist || []).join(", ");
     $("lbl-cache-cnt").textContent = st.skill_cache_count ?? 0;
+
+    // Ambient Screen Observer
+    $("chk-amb-enabled").checked = !!c.ambient_observe_enabled;
+    $("chk-amb-auto-mem").checked = c.ambient_auto_memory !== false;
+    $("chk-amb-voice").checked = !!c.ambient_voice_nudge;
+    $("in-amb-interval").value = c.ambient_interval_sec ?? 5;
+    if ($("sel-amb-preset")) $("sel-amb-preset").value = c.ambient_ai_preset || "";
+    if ($("in-amb-model")) $("in-amb-model").value = c.ambient_ai_model || "";
+    if ($("in-amb-key")) $("in-amb-key").value = c.ambient_ai_api_key || "";
+    setSeg("seg-amb-rem-mode", c.ambient_reminder_mode || "confirm");
+    setSeg("seg-amb-vision-mode", c.ambient_vision_mode || "ocr_text");
+    if (st.ambient) renderAmbient(st.ambient);
 
     // Initial logs & chats
     const logBody = $("log-body");
@@ -477,6 +516,74 @@
     });
   }
 
+  /* ---------------- Ambient Screen Observer Renderer ---------------- */
+  function renderAmbient(amb) {
+    if (!amb) return;
+    const stats = amb.stats || {};
+    const props = amb.proposals || [];
+    const acts = amb.activities || [];
+
+    $("amb-prop-cnt").textContent = props.length;
+    const badge = $("nav-ambient-badge");
+    if (badge) {
+      badge.textContent = props.length;
+      badge.style.display = props.length > 0 ? "inline-flex" : "none";
+    }
+
+    $("amb-stats-sub").textContent =
+      `已巡检 ${stats.scans_checked || 0} 次 · 省流跳过 ${stats.skipped_unchanged || 0} 次 · LLM 抽取 ${stats.llm_calls || 0} 次 · 自动记入 ${stats.memories_saved || 0} 条星图记忆`;
+    if ($("amb-model-pill") && stats.active_model) {
+      $("amb-model-pill").textContent = stats.active_model;
+      $("amb-model-pill").className = stats.active_model.startsWith("独立解耦") ? "pill ok" : "pill";
+    }
+    $("amb-status-bar").textContent =
+      `状态：${stats.last_status || "待机"}` + (stats.last_window && stats.last_window !== "-" ? ` · 最近窗口：${stats.last_window}` : "");
+
+    const propEl = $("amb-prop-list");
+    if (!props.length) {
+      propEl.innerHTML = `<div class="chat-empty">暂无待确认日程 — 开启「环境读屏」或点击右上角立即分析授权窗口</div>`;
+    } else {
+      propEl.innerHTML = props.map((p) => {
+        const isRes = p.action === "reschedule";
+        const tag = isRes
+          ? `<span class="pill warn">改期：${esc(p.old_due_str)} → ${esc(p.due_str)}</span>`
+          : `<span class="pill ok">${esc(p.due_str)}</span>`;
+        return `
+          <div class="prop-card">
+            <div style="min-width:0;flex:1">
+              <div class="row-gap">${tag}<span class="pill">${esc(p.source_app)}</span></div>
+              <div class="rem-text" style="margin-top:4px;font-weight:600">${esc(p.content)}</div>
+              <div class="prop-meta">${esc(p.source_title || "")} · 置信度 ${Math.round((p.confidence || 0.8) * 100)}%</div>
+            </div>
+            <div class="row-gap" style="flex-shrink:0">
+              <button class="btn btn-primary btn-sm" data-amb-ok="${esc(p.id)}">${isRes ? "确认改期" : "加入提醒"}</button>
+              <button class="btn btn-ghost btn-sm" data-amb-no="${esc(p.id)}">忽略</button>
+            </div>
+          </div>`;
+      }).join("");
+      propEl.querySelectorAll("button[data-amb-ok]").forEach((b) => {
+        b.onclick = async () => {
+          const r = await apiPost("/api/ambient/approve", { id: b.dataset.ambOk });
+          if (r.ok) { showToast("日程已生效", r.message); loadMemory(); }
+        };
+      });
+      propEl.querySelectorAll("button[data-amb-no]").forEach((b) => {
+        b.onclick = async () => { await apiPost("/api/ambient/dismiss", { id: b.dataset.ambNo }); };
+      });
+    }
+
+    const actEl = $("amb-act-list");
+    if (!acts.length) {
+      actEl.innerHTML = `<div class="chat-empty">尚未产生自动感知记录（密码框/网银/无痕窗口永久硬跳过）</div>`;
+    } else {
+      actEl.innerHTML = acts.map((a) => `
+        <div class="act-item">
+          <div class="act-head"><span>${esc(a.app)} · ${esc(a.title || "")}</span><span class="num">${esc(a.time)}</span></div>
+          <div>${esc(a.detail)}</div>
+        </div>`).join("");
+    }
+  }
+
   /* ---------------- Screen & PC Tab ---------------- */
   async function loadWindows() {
     const res = await apiGet("/api/screen/windows");
@@ -584,6 +691,10 @@
       const d = JSON.parse(e.data);
       $("presence-pill").textContent = d.text || "";
       $("top-gaze").textContent = `${d.look ?? 0}%`;
+      const curAtt = $("att-strip").textContent || "";
+      if (curAtt.startsWith("实时感知") || curAtt.startsWith("实时注视")) {
+        $("att-strip").textContent = `实时注视: ${d.look ?? 0}% (峰值 ${d.look_pk ?? d.look ?? 0}%) · 在座感知正常`;
+      }
       if (d.state === "dim" || d.state === "off") {
         updateVisorMood("sleepy", d.state === "off" ? "护眼息屏休眠中" : "离座轻度调暗");
       } else if ((d.look ?? 0) >= 60) {
@@ -608,6 +719,7 @@
     });
     es.addEventListener("vp_event", (e) => updateVpModal(JSON.parse(e.data)));
     es.addEventListener("memory_changed", () => { if (S.activeTab === "memory") loadMemory(); });
+    es.addEventListener("ambient_update", (e) => renderAmbient(JSON.parse(e.data)));
     es.addEventListener("confirm_request", (e) => showConfirmModal(JSON.parse(e.data)));
     es.addEventListener("confirm_cleared", () => closeModal("modal-confirm"));
     es.addEventListener("toast", (e) => { const d = JSON.parse(e.data); showToast(d.title || "Lumo", d.message || ""); });
@@ -616,13 +728,37 @@
       $("accel-status").textContent = d.status || "";
       if (!d.running) probeGpu();
     });
+    es.addEventListener("cam_state", (e) => {
+      const d = JSON.parse(e.data);
+      S.camActive = !!d.running;
+      $("btn-cam-toggle").textContent = S.camActive ? "停止实时画面" : "开启实时画面";
+      if (!S.camActive) {
+        $("cam-fps-pill").textContent = "IDLE · 0 FPS";
+        $("cam-placeholder").textContent = "点击右上角「开启实时画面」建立局域网预览流";
+        if ($("cam-img").style.display !== "block") $("cam-placeholder").style.display = "block";
+      } else if (d.status) {
+        $("cam-fps-pill").textContent = d.yielding ? "避让中" : "连接中…";
+        if ($("cam-img").style.display !== "block") {
+          $("cam-placeholder").textContent = d.status;
+          $("cam-placeholder").style.display = "block";
+        }
+      }
+    });
     es.addEventListener("cam_frame", (e) => {
+      if (!S.camActive) return;
       const d = JSON.parse(e.data);
       $("cam-fps-pill").textContent = `LIVE · ${d.fps} FPS · ${d.kb} KB`;
+      if (S.camImgBusy) return;
       const img = $("cam-img");
+      S.camImgBusy = true;
+      const done = () => { S.camImgBusy = false; };
+      img.onload = () => {
+        done();
+        img.style.display = "block";
+        $("cam-placeholder").style.display = "none";
+      };
+      img.onerror = done;
       img.src = `/api/camera/frame?t=${Date.now()}`;
-      img.style.display = "block";
-      $("cam-placeholder").style.display = "none";
     });
     es.addEventListener("state_dirty", () => refreshState());
   }
@@ -775,10 +911,27 @@
 
     // Camera
     $("btn-cam-toggle").onclick = async () => {
-      S.camActive = !S.camActive;
-      await apiPost("/api/camera/stream", { enabled: S.camActive });
-      $("btn-cam-toggle").textContent = S.camActive ? "停止实时画面" : "开启实时画面";
-      if (!S.camActive) $("cam-fps-pill").textContent = "IDLE · 0 FPS";
+      const btn = $("btn-cam-toggle");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const next = !S.camActive;
+      try {
+        const res = await apiPost("/api/camera/stream", { enabled: next });
+        S.camActive = !!res.running;
+        btn.textContent = S.camActive ? "停止实时画面" : "开启实时画面";
+        if (S.camActive) {
+          $("cam-fps-pill").textContent = "连接中…";
+          if ($("cam-img").style.display !== "block") {
+            $("cam-placeholder").textContent = res.status || "正在连接机器人镜头画面…";
+          }
+        } else {
+          $("cam-fps-pill").textContent = "IDLE · 0 FPS";
+        }
+      } catch (err) {
+        showToast("实时画面切换失败", String(err || "请重试"));
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     // Memory Star Graph
@@ -845,6 +998,62 @@
     ["chk-screen-read", "chk-pc-use", "chk-l2-auto", "chk-prewarm", "chk-gpu-ocr", "chk-local-vlm", "in-local-vlm", "in-max-steps"].forEach((id) => {
       $(id).onchange = savePcPolicy;
     });
+
+    // Ambient Screen Observer Controls
+    const saveAmbientPolicy = async (showNotice = false) => {
+      const remMode = $("seg-amb-rem-mode").querySelector("button.active")?.dataset.val || "confirm";
+      const visMode = $("seg-amb-vision-mode")?.querySelector("button.active")?.dataset.val || "ocr_text";
+      await apiPost("/api/settings", {
+        ambient_observe_enabled: $("chk-amb-enabled").checked,
+        ambient_auto_memory: $("chk-amb-auto-mem").checked,
+        ambient_voice_nudge: $("chk-amb-voice").checked,
+        ambient_interval_sec: Number($("in-amb-interval").value || 5),
+        ambient_reminder_mode: remMode,
+        ambient_vision_mode: visMode,
+        ambient_ai_preset: $("sel-amb-preset").value,
+        ambient_ai_model: $("in-amb-model").value.trim(),
+        ambient_ai_api_key: $("in-amb-key").value.trim(),
+      });
+      if (showNotice) {
+        const preset = $("sel-amb-preset").value;
+        const key = $("in-amb-key").value.trim();
+        const isOl = preset.toLowerCase().includes("ollama");
+        showToast("后台分析模型已保存", (preset && (isOl || key)) ? `已解耦独立运行 (${$("in-amb-model").value.trim() || "默认轻量模型"})` : "已回退跟随主聊天模型");
+      }
+    };
+    $("seg-amb-rem-mode").querySelectorAll("button").forEach((b) => {
+      b.onclick = () => { setSeg("seg-amb-rem-mode", b.dataset.val); saveAmbientPolicy(false); };
+    });
+    $("seg-amb-vision-mode")?.querySelectorAll("button").forEach((b) => {
+      b.onclick = () => {
+        setSeg("seg-amb-vision-mode", b.dataset.val);
+        saveAmbientPolicy(false);
+        showToast("分析引擎已切换", b.dataset.val === "vision_vlm" ? "多模态整窗识图（分清左右气泡、群名与上下文）" : "本地 OCR 传字（极省流量）");
+      };
+    });
+    ["chk-amb-enabled", "chk-amb-auto-mem", "chk-amb-voice", "in-amb-interval"].forEach((id) => {
+      $(id).onchange = () => saveAmbientPolicy(false);
+    });
+    $("sel-amb-preset").onchange = () => {
+      const v = $("sel-amb-preset").value;
+      if (v.includes("智谱") && !$("in-amb-model").value.trim()) $("in-amb-model").value = "glm-4.6-flash";
+      else if (v.toLowerCase().includes("ollama") && !$("in-amb-model").value.trim()) $("in-amb-model").value = "qwen2.5:3b";
+      else if (!v) { $("in-amb-model").value = ""; $("in-amb-key").value = ""; }
+      saveAmbientPolicy(false);
+    };
+    $("btn-save-amb-llm").onclick = () => saveAmbientPolicy(true);
+    const triggerAmbientScan = async () => {
+      showToast("环境读屏", "正在分析当前授权窗口中的文档/消息…");
+      const r = await apiPost("/api/ambient/analyze_now", {});
+      if (!r.ok) showToast("分析提示", r.error || "当前无授权窗口");
+      else if (r.skipped || !r.worth) showToast("分析完成", r.summary || r.reason || "暂无需要记入星图的新内容");
+      else {
+        showToast(`✨ 已分析 ${r.app || "窗口"}`, r.summary || `记入 ${(r.memories || []).length} 条记忆 / ${(r.proposals || []).length} 条待确认日程`);
+        if (S.activeTab === "memory") loadMemory();
+      }
+    };
+    $("btn-amb-scan-now").onclick = triggerAmbientScan;
+    $("btn-amb-scan-mem").onclick = triggerAmbientScan;
     $("btn-save-wl").onclick = async () => {
       const wl = $("in-wl").value.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
       await apiPost("/api/settings", { screen_whitelist: wl });

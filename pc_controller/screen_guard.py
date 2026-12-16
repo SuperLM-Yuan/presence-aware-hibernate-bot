@@ -323,6 +323,63 @@ class WhitelistScreenGuard:
         except Exception:
             return None
 
+    def capture_window_direct_pil(self, hwnd: int, rect: Tuple[int, int, int, int], max_width: int = 1920):
+        """使用 Win32 PrintWindow(PW_RENDERFULLCONTENT) 直接抓取目标窗口自身画面，
+        即使 Lumo 控制窗口当前挡在 WPS/微信 前面也能准确读到目标窗口正文；失败时自动回退桌面区域截图。"""
+        if not HAS_PIL or not hwnd:
+            return self.capture_window_pil(rect, max_width=max_width)
+        l, t, r, b = rect
+        w, h = r - l, b - t
+        if w < 40 or h < 40:
+            return None
+        try:
+            gdi32 = ctypes.windll.gdi32
+            class _BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+                ]
+            hwnd_dc = user32.GetWindowDC(hwnd)
+            if not hwnd_dc:
+                return self.capture_window_pil(rect, max_width=max_width)
+            mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+            bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+            old_bmp = gdi32.SelectObject(mem_dc, bmp)
+            ok = user32.PrintWindow(hwnd, mem_dc, 2)  # PW_RENDERFULLCONTENT = 2
+            if not ok:
+                ok = user32.PrintWindow(hwnd, mem_dc, 0)
+            img = None
+            if ok:
+                bmi = _BITMAPINFOHEADER()
+                bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bmi.biWidth = w
+                bmi.biHeight = -h  # top-down DIB
+                bmi.biPlanes = 1
+                bmi.biBitCount = 32
+                bmi.biCompression = 0  # BI_RGB
+                buf = ctypes.create_string_buffer(w * h * 4)
+                got = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+                if got:
+                    img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+            gdi32.SelectObject(mem_dc, old_bmp)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(hwnd, hwnd_dc)
+            if img is not None:
+                # 检查是否为纯黑/全空白失败帧
+                extrema = img.convert("L").getextrema()
+                if extrema and (extrema[1] - extrema[0]) >= 12:
+                    if img.width > max_width:
+                        nh = max(1, int(img.height * (max_width / float(img.width))))
+                        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+                        img = img.resize((max_width, nh), resample)
+                    return img
+        except Exception:
+            pass
+        return self.capture_window_pil(rect, max_width=max_width)
+
     def read_authorized_window(
         self,
         target_hint: str = "",

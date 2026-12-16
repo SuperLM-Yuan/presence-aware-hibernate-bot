@@ -167,6 +167,15 @@ def load_config():
         "computer_local_vlm_enabled": False,
         "computer_local_vlm_model": "",
         "computer_visual_max_steps": 12,
+        # 环境读屏自动沉淀记忆与智能日程（默认关闭，隐私保守）
+        "ambient_observe_enabled": False,
+        "ambient_interval_sec": 5,
+        "ambient_auto_memory": True,
+        "ambient_reminder_mode": "confirm",
+        "ambient_voice_nudge": False,
+        "ambient_ai_preset": "",
+        "ambient_ai_model": "",
+        "ambient_ai_api_key": "",
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -841,9 +850,10 @@ class TriLinkManager:
                     s.bind((bind_ip, 0))
                     s.sendto(payload, (ip, UDP_PORT))
                     s.close()
-                    continue
                 except Exception:
                     pass
+            # 必须同时从 self.udp_sock (本地19527端口) 发一次单播：
+            # 这样 Windows 防火墙会自动为 19527 端口打开有状态回包通道，免管理员权限也能收到板端 1Hz 心跳！
             try:
                 self.udp_sock.sendto(payload, (ip, UDP_PORT))
             except Exception:

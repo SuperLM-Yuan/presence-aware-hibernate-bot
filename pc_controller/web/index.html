@@ -62,6 +62,7 @@
         <button class="nav-item" data-tab="memory">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="7" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="17" r="2"/><path d="M6.8 7.2 10 10.2M17.2 8.2 14 10.4M7.7 16.7 10.3 13.8M16.3 15.8 13.9 13.7"/></svg>
           <span>记忆星图与提醒</span>
+          <span class="nav-badge" id="nav-ambient-badge" style="display:none">0</span>
         </button>
         <button class="nav-item" data-tab="pc">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H4z"/><path d="M9 9l2 2-2 2M13 13h3M8 20h8"/></svg>
@@ -474,6 +475,34 @@
               </div>
             </div>
           </div>
+
+          <!-- 环境读屏待确认智能日程箱 + 实时沉淀活动流 -->
+          <div class="grid-2" style="margin-top:16px">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">待确认智能日程箱 <span class="pill warn num" id="amb-prop-cnt">0</span></div>
+                  <div class="card-sub">从屏幕聊天/文档中自动识别的会议、DDL 与改期通知，一键确认入提醒</div>
+                </div>
+                <button class="btn btn-accent btn-sm" id="btn-amb-scan-mem">立即分析当前窗口</button>
+              </div>
+              <div class="rem-list compact" id="amb-prop-list">
+                <div class="chat-empty">暂无待确认日程 — 开启「环境读屏」或点击右上角立即分析授权窗口</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">环境读屏沉淀记录</div>
+                  <div class="card-sub" id="amb-stats-sub">已巡检 0 次 · 省流跳过 0 次 · 自动记入 0 条星图记忆</div>
+                </div>
+              </div>
+              <div class="rem-list compact" id="amb-act-list">
+                <div class="chat-empty">尚未产生自动感知记录（密码框/网银/无痕窗口永久硬跳过）</div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ==================== TAB 5: 读屏与控电脑 ==================== -->
@@ -537,6 +566,78 @@
                 <button class="btn btn-sm btn-accent" id="btn-install-cuda" style="display:none">一键装 CUDA</button>
               </div>
               <div class="accel-status" id="accel-status">正在检测本机 GPU / Ollama 状态…</div>
+            </div>
+
+            <!-- 环境读屏自动感知控制卡（四级漏斗：差分取字 → 记忆星图 & 待确认日程） -->
+            <div class="card span-2">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">环境读屏自动感知（四级漏斗 · 文档/消息 → 记忆星图 & 智能日程）</div>
+                  <div class="card-sub">仅在授权窗口画面与文字真正新增时触发轻量抽取，发呆/刷剧 0 算力消耗；敏感窗口永久硬拦截</div>
+                </div>
+                <div class="row-gap">
+                  <div class="seg" id="seg-amb-rem-mode">
+                    <button data-val="confirm" class="active">进待确认箱 (推荐)</button>
+                    <button data-val="auto">高置信自动入提醒</button>
+                  </div>
+                  <button class="btn btn-accent btn-sm" id="btn-amb-scan-now">立即分析当前窗口</button>
+                </div>
+              </div>
+              <div class="toggle-grid cols-3">
+                <label class="toggle-row">
+                  <span>开启后台环境读屏感知</span>
+                  <input type="checkbox" class="switch" id="chk-amb-enabled" />
+                </label>
+                <label class="toggle-row">
+                  <span>文档/消息要点自动写入记忆星图</span>
+                  <input type="checkbox" class="switch" id="chk-amb-auto-mem" />
+                </label>
+                <label class="toggle-row">
+                  <span>发现新日程时轻声语音提示</span>
+                  <input type="checkbox" class="switch" id="chk-amb-voice" />
+                </label>
+              </div>
+              <div class="form-row" style="margin-top:10px;align-items:center;flex-wrap:wrap">
+                <div class="seg" id="seg-amb-vision-mode" title="本地 OCR 只传脱敏文字（省流）；多模态整窗识图把变化后的授权窗口完整截图发给视觉大模型，能分清左右气泡、顶部群名与上下文">
+                  <button data-val="ocr_text" class="active">本地 OCR 传字 (极省流)</button>
+                  <button data-val="vision_vlm">多模态整窗识图 (高准确)</button>
+                </div>
+                <label class="field inline-num">
+                  <span>变化巡检周期(秒)</span>
+                  <input type="number" id="in-amb-interval" min="3" max="180" value="5" />
+                </label>
+                <span class="pill" id="amb-model-pill">跟随主模型</span>
+                <span class="accel-status" id="amb-status-bar" style="margin:0">状态：待机（未开启自动环境读屏）</span>
+              </div>
+              <div class="hairline"></div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span>独立后台分析服务商（留空默认跟随主聊天模型）</span>
+                  <select id="sel-amb-preset">
+                    <option value="">跟随主聊天模型（默认）</option>
+                  </select>
+                </label>
+                <label class="field flex-1">
+                  <span>后台分析模型（如 glm-4.6-flash / qwen2.5:3b）</span>
+                  <input type="text" id="in-amb-model" list="dl-amb-models" placeholder="留空自动使用推荐轻量模型" />
+                  <datalist id="dl-amb-models">
+                    <option value="glm-4.6v-flash"></option>
+                    <option value="glm-4.6-flash"></option>
+                    <option value="glm-4.5-flash"></option>
+                    <option value="glm-4-flash"></option>
+                    <option value="deepseek-flash"></option>
+                    <option value="qwen-vl-plus"></option>
+                    <option value="qwen-turbo"></option>
+                    <option value="qwen2.5vl:7b"></option>
+                    <option value="qwen2.5:3b"></option>
+                  </datalist>
+                </label>
+                <label class="field flex-1">
+                  <span>独立 API Key（清空即刻回退主模型；Ollama 免填）</span>
+                  <input type="password" id="in-amb-key" placeholder="留空 = 自动跟随主聊天模型" />
+                </label>
+                <button class="btn btn-sm self-end" id="btn-save-amb-llm">保存模型</button>
+              </div>
             </div>
 
             <!-- 左栏：读屏守卫与桌面可见窗口 -->

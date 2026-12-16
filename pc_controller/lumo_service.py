@@ -62,6 +62,7 @@ from deskbot_pc import (
     user32,
 )
 import winreg
+from ambient_observer import AmbientScreenObserver
 from memory_graph import MEMORY_CATEGORIES, MemoryGraphStore, parse_chinese_reminder
 from screen_guard import DEFAULT_SCREEN_WHITELIST, WhitelistScreenGuard
 
@@ -193,15 +194,15 @@ class LumoBackendService:
     def __init__(self, on_tray_state: Optional[Callable[[Tuple[int, int, int], str], None]] = None):
         self.on_tray_state = on_tray_state or (lambda _c, _t: None)
         self.cfg: Dict[str, Any] = load_config()
-        self._cfg_lock = threading.Lock()
+        self._cfg_lock = threading.RLock()
         self._running = True
 
         # SSE 事件广播订阅者
-        self._sse_lock = threading.Lock()
+        self._sse_lock = threading.RLock()
         self._sse_subs: List[queue.Queue] = []
 
         # 运行日志 / 对话记录 / 遥测缓存
-        self._logs_lock = threading.Lock()
+        self._logs_lock = threading.RLock()
         self._logs: List[str] = []
         self._chats: List[Dict[str, str]] = []
         self._last_snapshot_b64: str = ""
@@ -211,25 +212,28 @@ class LumoBackendService:
         self._ai_status_color: str = "muted"
         self._presence_text: str = "等待设备连接..."
         self._presence_state: str = "offline"
+        self._gaze_now: int = 0
         self._monitors_info: List[Dict[str, Any]] = []
         self._vp_state: Dict[str, Any] = {"active": False}
         self._cuda_install_state: Dict[str, Any] = {"running": False, "status": ""}
 
         # 摄像头实时拉流
         self._cam_running = False
-        self._cam_lock = threading.Lock()
+        self._cam_gen = 0
+        self._cam_lock = threading.RLock()
         self._cam_frame_jpg: bytes = b""
         self._cam_fps: float = 0.0
         self._cam_res: str = ""
+        self._last_ai_conn_flag: bool = False
 
         # 安全确认弹窗挂起队列 (WebView 内置 L2/L3 弹窗)
-        self._confirm_lock = threading.Lock()
+        self._confirm_lock = threading.RLock()
         self._pending_confirm: Optional[Dict[str, Any]] = None
         self._confirm_evt = threading.Event()
         self._confirm_result = False
 
         # 多设备注册表
-        self._dev_lock = threading.Lock()
+        self._dev_lock = threading.RLock()
         self.devices: Dict[str, Dict[str, Any]] = {}
         self.wifi_connected_ids: set[str] = set()
         self.primary_id: str = str(self.cfg.get("active_id") or "")
@@ -300,6 +304,31 @@ class LumoBackendService:
             on_memory_changed=lambda: self._emit("memory_changed", {}),
         )
 
+        # 环境读屏感知器（四级漏斗：文档/消息自动沉淀记忆星图 & 待确认智能日程箱）
+        self.ambient = AmbientScreenObserver(
+            screen_guard=self.screen_guard,
+            memory_store=self.memory_store,
+            get_cfg_fn=self._snapshot_cfg,
+            on_log=self.log,
+            on_event=self._on_ambient_event,
+            is_away_fn=lambda: bool(self.disp.is_dimmed or self.disp.is_screen_off),
+        )
+        self.ambient.set_policy(
+            enabled=bool(self.cfg.get("ambient_observe_enabled", False)),
+            interval_sec=float(self.cfg.get("ambient_interval_sec", 5) or 5),
+            auto_memory=bool(self.cfg.get("ambient_auto_memory", True)),
+            reminder_mode=str(self.cfg.get("ambient_reminder_mode", "confirm") or "confirm"),
+            voice_nudge=bool(self.cfg.get("ambient_voice_nudge", False)),
+            vision_mode=str(self.cfg.get("ambient_vision_mode", "ocr_text") or "ocr_text"),
+        )
+        self.ai.attach_v2_brain(
+            memory_store=self.memory_store,
+            screen_guard=self.screen_guard,
+            computer_ctrl=self.computer_ctrl,
+            ambient_observer=self.ambient,
+            on_memory_changed=lambda: self._emit("memory_changed", {}),
+        )
+
         self._watchdog_thread: Optional[threading.Thread] = None
 
     # ---------------- 生命周期 ----------------
@@ -308,6 +337,7 @@ class LumoBackendService:
         self.link.start()
         self.ai.start()
         self.memory_store.start_scheduler()
+        self.ambient.start()
         self._apply_saved_wifi_targets()
         self._watchdog_thread = threading.Thread(target=self._background_loop, daemon=True, name="lumo_bg_tick")
         self._watchdog_thread.start()
@@ -316,6 +346,10 @@ class LumoBackendService:
     def stop(self):
         self._running = False
         self._cam_running = False
+        try:
+            self.ambient.stop()
+        except Exception:
+            pass
         try:
             self.disp._hide_blackout()
         except Exception:
@@ -431,6 +465,7 @@ class LumoBackendService:
             "paused": self.paused,
             "presence_text": self._presence_text,
             "presence_state": self._presence_state,
+            "gaze_now": self._gaze_now,
             "ai_status_text": self._ai_status_text,
             "ai_status_color": self._ai_status_color,
             "ai_connected": bool(self.ai.connected),
@@ -453,6 +488,7 @@ class LumoBackendService:
             "skill_cache_count": self.computer_ctrl.cache_count(),
             "pending_confirm": self._pending_confirm,
             "cuda_install": dict(self._cuda_install_state),
+            "ambient": self.ambient.get_snapshot(),
             "logs": logs_tail,
             "chats": chats_tail,
         }
@@ -491,23 +527,34 @@ class LumoBackendService:
                 wl = [x.strip().lower() for x in wl.split(",") if x.strip()]
             elif not isinstance(wl, list):
                 wl = list(self.screen_guard.whitelist)
+            self.cfg["screen_whitelist"] = wl
+            cfg_snap = dict(self.cfg)
 
-            self.screen_guard.set_policy(
-                enabled=bool(self.cfg.get("screen_read_enabled", False)),
-                whitelist=wl,
-                allow_all=bool(self.cfg.get("screen_allow_all", False)),
-            )
-            self.computer_ctrl.set_policy(
-                enabled=bool(self.cfg.get("computer_use_enabled", False)),
-                allow_l2_auto=bool(self.cfg.get("computer_l2_auto", False)),
-            )
-            self.computer_ctrl.set_accel_policy(
-                speculative_prewarm=bool(self.cfg.get("computer_prewarm_ocr", True)),
-                gpu_ocr_enabled=bool(self.cfg.get("computer_gpu_ocr", False)),
-                local_vlm_enabled=bool(self.cfg.get("computer_local_vlm_enabled", False)),
-                local_vlm_model=str(self.cfg.get("computer_local_vlm_model", "") or ""),
-                visual_max_steps=max(4, min(25, int(self.cfg.get("computer_visual_max_steps", 12) or 12))),
-            )
+        # 所有子引擎策略同步全部在释放 _cfg_lock 之后执行，彻底杜绝任何回调重入死锁！
+        self.screen_guard.set_policy(
+            enabled=bool(cfg_snap.get("screen_read_enabled", False)),
+            whitelist=list(cfg_snap.get("screen_whitelist") or []),
+            allow_all=bool(cfg_snap.get("screen_allow_all", False)),
+        )
+        self.computer_ctrl.set_policy(
+            enabled=bool(cfg_snap.get("computer_use_enabled", False)),
+            allow_l2_auto=bool(cfg_snap.get("computer_l2_auto", False)),
+        )
+        self.computer_ctrl.set_accel_policy(
+            speculative_prewarm=bool(cfg_snap.get("computer_prewarm_ocr", True)),
+            gpu_ocr_enabled=bool(cfg_snap.get("computer_gpu_ocr", False)),
+            local_vlm_enabled=bool(cfg_snap.get("computer_local_vlm_enabled", False)),
+            local_vlm_model=str(cfg_snap.get("computer_local_vlm_model", "") or ""),
+            visual_max_steps=max(4, min(25, int(cfg_snap.get("computer_visual_max_steps", 12) or 12))),
+        )
+        self.ambient.set_policy(
+            enabled=bool(cfg_snap.get("ambient_observe_enabled", False)),
+            interval_sec=float(cfg_snap.get("ambient_interval_sec", 5) or 5),
+            auto_memory=bool(cfg_snap.get("ambient_auto_memory", True)),
+            reminder_mode=str(cfg_snap.get("ambient_reminder_mode", "confirm") or "confirm"),
+            voice_nudge=bool(cfg_snap.get("ambient_voice_nudge", False)),
+            vision_mode=str(cfg_snap.get("ambient_vision_mode", "ocr_text") or "ocr_text"),
+        )
 
         self._persist_cfg()
         new_asr = self.cfg.get("asr_model", "small")
@@ -619,15 +666,18 @@ class LumoBackendService:
                 ip = d.get("ip") or ""
                 if not ip or ip == "0.0.0.0":
                     continue
-                if mode == "multi" or did == self.primary_id:
+                if mode == "multi" or did == self.primary_id or not self.primary_id:
                     peers[did] = ip
                     wifi_fresh = (now - float(d.get("last_seen") or 0.0)) <= 12.0
                     if wifi_fresh or find_same_subnet_local_ip(ip):
                         ai_targets[ip] = d.get("name") or did
-                        if did == self.primary_id:
+                        if did == self.primary_id or not prim_ip:
                             prim_ip = ip
         self.link.set_wifi_peers(peers)
-        self.ai.set_targets(ai_targets, primary_ip=prim_ip)
+        sig = (tuple(sorted(ai_targets.items())), prim_ip)
+        if getattr(self, "_last_ai_route_sig", None) != sig:
+            self._last_ai_route_sig = sig
+            self.ai.set_targets(ai_targets, primary_ip=prim_ip)
 
     def connect_device(self, dev_id: str) -> Dict[str, Any]:
         with self._dev_lock:
@@ -802,7 +852,7 @@ class LumoBackendService:
         return {"ok": False, "error": f"未知操作 {action}"}
 
     # ---------------- 设备回调处理 ----------------
-    def _on_robot_seen(self, msg: dict, source_ip: str):
+    def _on_robot_seen(self, msg: dict, source_ip: str, from_udp: bool = True):
         info = robot_from_packet(msg, source_ip)
         if not info:
             return
@@ -825,7 +875,7 @@ class LumoBackendService:
             if ip and ip != "0.0.0.0":
                 ip_changed = (d.get("ip") != ip)
                 d["ip"] = ip
-                if source_ip:
+                if from_udp:
                     d["last_seen"] = now
                     d["online_wifi"] = True
             if not self.primary_id:
@@ -833,9 +883,14 @@ class LumoBackendService:
             dev_name = d["name"]
             ssid_s = d.get("wifi_ssid") or ""
 
-        if source_ip and (not was_online or ip_changed):
+        if from_udp and (not was_online or ip_changed):
             self.log(f"[Wi-Fi发现] {dev_name}  {ip}" + (f" ({ssid_s})" if ssid_s else ""))
             self._persist_cfg()
+            self._refresh_wifi_routes()
+            self._emit("devices", self.list_devices_snapshot())
+        elif (not from_udp) and ip and ip != "0.0.0.0" and int(msg.get("wst", 2)) == 2 and find_same_subnet_local_ip(ip):
+            # 蓝牙上报板子已拿到同网段 IP -> 立刻拉起出站 TCP 19528 与定向 UDP 探测
+            self.link.set_probe_ips([ip])
             self._refresh_wifi_routes()
             self._emit("devices", self.list_devices_snapshot())
 
@@ -846,6 +901,7 @@ class LumoBackendService:
         if not evt or evt == "announce":
             return
         now = time.time()
+        is_ble = str(source or "").startswith("BLE")
         ip = str(msg.get("ip") or "").strip()
         ssid = str(msg.get("ssid") or "").strip()
         with self._dev_lock:
@@ -858,7 +914,7 @@ class LumoBackendService:
                 d["name"] = str(msg.get("name"))
             if ip and ip != "0.0.0.0":
                 d["ip"] = ip
-                if source != "BLE":
+                if not is_ble:
                     d["last_seen"] = now
                     d["online_wifi"] = True
             if ssid:
@@ -874,6 +930,14 @@ class LumoBackendService:
             dev_ip = d.get("ip") or ip
             dev_ssid = d.get("wifi_ssid") or ssid
 
+        if dev_ip and dev_ip != "0.0.0.0":
+            # 若板端心跳（哪怕经蓝牙）回报已连网(wst==2)且与电脑同网段，但语音通道尚未拉起 -> 立刻刷新路由直连 TCP 19528
+            if int(msg.get("wst", 2 if not is_ble else 0)) == 2 and not self.ai.is_tcp_alive(dev_ip):
+                if find_same_subnet_local_ip(dev_ip) and (now - getattr(self, "_last_route_kick_t", 0.0)) > 3.0:
+                    self._last_route_kick_t = now
+                    self.link.set_probe_ips([dev_ip])
+                    self._refresh_wifi_routes()
+
         # 麦克风电平周期日志
         rms = int(msg.get("rms") or 0)
         if msg.get("mic") is not None:
@@ -883,22 +947,26 @@ class LumoBackendService:
                 self.log(f"[语音][{dev_name}] 麦克风电平正常 峰值={self._rms_peak} 当前={rms}（说话一般 >400 触发 LISTENING）")
                 self._rms_peak = 0
 
-        # 注视度同步
-        if dev_ip and "look" in msg:
+        # 实时注视度同步（固件真实字段名: look / look_pk / fa）
+        faces = int(msg.get("faces", 0))
+        occ = int(msg.get("occ", 0))
+        look = int(msg.get("look", 0))
+        look_pk = int(msg.get("look_pk", look))
+        face_area = int(msg.get("fa", msg.get("face_area", 0)))
+        self._gaze_now = look
+        if dev_ip and ("look" in msg or "look_pk" in msg):
             try:
                 self.ai.update_gaze_from_heartbeat(
                     dev_ip,
-                    look=int(msg.get("look", 0)),
-                    faces=int(msg.get("faces", 0)),
-                    face_area=int(msg.get("face_area", 0)),
+                    look_now=look,
+                    look_peak=look_pk,
+                    face_cnt=faces,
+                    face_area=face_area,
                 )
             except Exception:
                 pass
 
         # 更新顶部在座遥测条
-        faces = int(msg.get("faces", 0))
-        occ = int(msg.get("occ", 0))
-        look = int(msg.get("look", 0))
         away = int(msg.get("away_s", msg.get("away", 0)))
         self._presence_state = evt
         state_cn = {"present": "在座", "wake": "在座", "dim": "离开调暗", "off": "离开息屏"}.get(evt, evt)
@@ -906,7 +974,15 @@ class LumoBackendService:
             f"[{dev_name}] {state_cn} · 人脸:{faces} · 占座:{occ}% · 注视:{look}% · "
             f"离开:{away}s" + (f" · IP:{dev_ip}" if dev_ip else "") + (f" ({dev_ssid})" if dev_ssid else "")
         )
-        self._emit("presence", {"text": self._presence_text, "state": evt, "faces": faces, "occ": occ, "look": look, "away": away})
+        self._emit("presence", {
+            "text": self._presence_text,
+            "state": evt,
+            "faces": faces,
+            "occ": occ,
+            "look": look,
+            "look_pk": look_pk,
+            "away": away,
+        })
 
         # 自动控屏触发
         if not self.paused:
@@ -925,6 +1001,23 @@ class LumoBackendService:
                     self.disp.wake_and_restore("设备感知回到座位")
                     self.on_tray_state((42, 111, 81), f"{APP_NAME} - 在座")
                     threading.Timer(0.8, self.refresh_monitors).start()
+                    # 离座回座简报：若离开期间环境读屏捕获到重要消息/待办，先用隐私安全的温和引子提示，详情等用户追问再展开
+                    digest = self.ambient.pop_away_digest()
+                    if digest:
+                        brief = "；".join(f"{x['app']}({x['summary']})" for x in digest[:3])
+                        self.log(f"[回座简报] 离开期间捕获 {len(digest)} 条动态：{brief}")
+                        self._emit("toast", {"title": "✨ 欢迎回来 · 离座简报", "message": brief})
+                        if self.ambient.voice_nudge:
+                            ctx_lines = [
+                                f"- 触发事件：用户刚才离座期间捕获到 {len(digest)} 条电脑屏幕重要动态",
+                                *[f"- [{x['time']}] {x['app']}: {x['summary']}" for x in digest[:5]],
+                            ]
+                            self.ai.speak_proactive(
+                                f"欢迎回来，你刚才离开时收到 {len(digest)} 条重要动态哦，要我给你讲一下详情吗？",
+                                context_note="\n".join(ctx_lines),
+                                icon="✨",
+                                open_followup_sec=30.0,
+                            )
 
     def _on_link_status(self):
         self._emit("devices", self.list_devices_snapshot())
@@ -961,7 +1054,11 @@ class LumoBackendService:
     def _on_ai_status(self, text: str, color: str):
         self._ai_status_text = text
         self._ai_status_color = color
-        self._emit("ai_status", {"text": text, "color": color, "connected": bool(self.ai.connected)})
+        conn_now = bool(self.ai.connected)
+        self._emit("ai_status", {"text": text, "color": color, "connected": conn_now})
+        if conn_now != getattr(self, "_last_ai_conn_flag", False):
+            self._last_ai_conn_flag = conn_now
+            self._emit("devices", self.list_devices_snapshot())
 
     def _on_ai_chat(self, role: str, text: str):
         item = {"role": role, "ts": time.strftime("%H:%M:%S"), "text": text}
@@ -982,15 +1079,24 @@ class LumoBackendService:
         self._emit("attention", self._last_attention)
 
     def _on_ai_voice_ready(self, ip: str, ready: bool):
-        self._emit("devices", self.list_devices_snapshot())
+        to_disc = []
         if ready:
             with self._dev_lock:
                 for did, d in self.devices.items():
-                    if d.get("ip") == ip and self.link.is_ble_connected(did):
-                        self.log(f"[连接] {d['name']} 已确认同 Wi-Fi 与语音通道稳定，自动断开蓝牙保底")
-                        self.link.disconnect_ble(did)
+                    if d.get("ip") == ip:
+                        d["last_seen"] = time.time()
+                        d["online_wifi"] = True
+                        to_disc.append((did, d["name"]))
+        for did, name in to_disc:
+            if self.link.is_ble_connected(did):
+                self.log(f"[连接] {name} 已确认同 Wi-Fi 与语音通道稳定，自动断开蓝牙保底")
+                self.link.disconnect_ble(did)
+        self._emit("devices", self.list_devices_snapshot())
 
     def start_voiceprint_enroll(self, target_samples: int = 3, append: bool = False) -> Dict[str, Any]:
+        # 立刻作废并清空进入向导前的残留对话与 TTS 队列，杜绝旧回复在录入第一句后抢话！
+        self.ai.abort_pending_dialog()
+
         def _on_evt(info: dict):
             self._vp_state = {"active": True, **info}
             self._emit("vp_event", self._vp_state)
@@ -1046,20 +1152,52 @@ class LumoBackendService:
 
     # ---------------- 摄像头实时画面 ----------------
     def set_camera_stream(self, enabled: bool) -> Dict[str, Any]:
-        if enabled and not self._cam_running:
-            self._cam_running = True
-            threading.Thread(target=self._camera_loop, daemon=True, name="lumo_cam_stream").start()
-        elif not enabled:
-            self._cam_running = False
-        self._emit("cam_state", {"running": self._cam_running})
-        return {"ok": True, "running": self._cam_running}
+        with self._cam_lock:
+            if enabled:
+                if not self._cam_running:
+                    self._cam_running = True
+                    self._cam_gen += 1
+                    gen = self._cam_gen
+                    threading.Thread(target=self._camera_loop, args=(gen,), daemon=True, name="lumo_cam_stream").start()
+            else:
+                self._cam_running = False
+                self._cam_gen += 1
+                self._cam_fps = 0.0
+            running_now = self._cam_running
+        status_txt = "正在连接机器人镜头画面…" if running_now else "已停止实时预览"
+        if running_now and not self.ai.connected:
+            status_txt = "等待机器人连入同 Wi-Fi 语音视觉通道…"
+        self._emit("cam_state", {"running": running_now, "status": status_txt})
+        return {"ok": True, "running": running_now, "status": status_txt}
 
-    def _camera_loop(self):
+    def _camera_loop(self, gen: int):
         cnt = 0
         t0 = time.time()
-        while self._running and self._cam_running:
-            jpg = self.ai.request_live_frame(timeout=2.5)
+        fail_streak = 0
+        last_notice = ""
+        target_interval = 0.25  # 上限 4 FPS，兼顾实时流畅与 ESP32-S3 Core0 Wi-Fi/语音稳定性
+        while self._running and self._cam_running and self._cam_gen == gen:
+            loop_t0 = time.time()
+            yield_reason = self.ai.is_live_frame_yielding()
+            if yield_reason:
+                notice_map = {
+                    "disconnected": "等待机器人连入同 Wi-Fi 通道…",
+                    "speaking": "正在收音对话，镜头自动避让…",
+                    "tts": "正在语音播报，镜头自动避让…",
+                }
+                msg = notice_map.get(yield_reason, "镜头暂缓中…")
+                if msg != last_notice:
+                    last_notice = msg
+                    self._emit("cam_state", {"running": True, "status": msg, "yielding": True})
+                time.sleep(0.5 if yield_reason == "disconnected" else 0.32)
+                continue
+
+            jpg = self.ai.request_live_frame(timeout=2.2)
+            if not self._cam_running or self._cam_gen != gen:
+                break
             if jpg and len(jpg) > 200:
+                fail_streak = 0
+                last_notice = ""
                 with self._cam_lock:
                     self._cam_frame_jpg = jpg
                 cnt += 1
@@ -1068,9 +1206,20 @@ class LumoBackendService:
                     self._cam_fps = cnt / dt
                     cnt = 0
                     t0 = time.time()
+                elif self._cam_fps <= 0.0:
+                    self._cam_fps = min(4.0, 1.0 / max(0.25, time.time() - loop_t0))
                 self._emit("cam_frame", {"fps": round(self._cam_fps, 1), "kb": round(len(jpg) / 1024.0, 1)})
+                rem = target_interval - (time.time() - loop_t0)
+                if rem > 0.02:
+                    time.sleep(rem)
             else:
-                time.sleep(0.25)
+                fail_streak += 1
+                if fail_streak >= 3:
+                    msg = "等待机器人镜头响应中（若正在识图或网络抖动会自动恢复）…"
+                    if msg != last_notice:
+                        last_notice = msg
+                        self._emit("cam_state", {"running": True, "status": msg, "yielding": True})
+                time.sleep(min(0.8, 0.28 + 0.12 * min(fail_streak, 4)))
 
     def get_latest_camera_jpeg(self) -> bytes:
         with self._cam_lock:
@@ -1226,6 +1375,28 @@ class LumoBackendService:
     def probe_gpu_accel(self) -> Dict[str, Any]:
         return detect_gpu_accel_status(check_ollama=True)
 
+    # ---------------- 环境读屏自动记忆 & 智能日程箱 ----------------
+    def _on_ambient_event(self, ev: str, data: Dict[str, Any]):
+        if ev == "ambient_nudge_voice":
+            txt = str((data or {}).get("text") or "").strip()
+            ctx = str((data or {}).get("context_note") or "").strip()
+            if txt:
+                self.ai.speak_proactive(txt, context_note=ctx, icon="✨", open_followup_sec=30.0)
+            return
+        self._emit(ev, data)
+
+    def get_ambient_state(self) -> Dict[str, Any]:
+        return self.ambient.get_snapshot()
+
+    def ambient_analyze_now(self, hint: str = "") -> Dict[str, Any]:
+        return self.ambient.analyze_now(target_hint=hint)
+
+    def ambient_approve_proposal(self, prop_id: str) -> Dict[str, Any]:
+        return self.ambient.approve_proposal(prop_id)
+
+    def ambient_dismiss_proposal(self, prop_id: str) -> Dict[str, Any]:
+        return self.ambient.dismiss_proposal(prop_id)
+
     def install_cuda_ocr_async(self) -> Dict[str, Any]:
         if self._cuda_install_state.get("running"):
             return {"ok": False, "error": "正在安装中，请稍候"}
@@ -1270,6 +1441,7 @@ class LumoBackendService:
         return {"ok": True}
 
     def _background_loop(self):
+        last_net_check = 0.0
         while self._running:
             time.sleep(0.5)
             try:
@@ -1277,5 +1449,10 @@ class LumoBackendService:
                     if get_pc_idle_seconds() < 1.5:
                         threading.Thread(target=self.disp.wake_and_restore, args=("检测到键盘/鼠标操作",), daemon=True).start()
                         self.on_tray_state((42, 111, 81), f"{APP_NAME} - 在座")
+                # 每 3 秒巡检一次电脑网卡变化：即使先开 Lumo.exe 后连手机热点，也能自动发现同网段并拉起 Wi-Fi TCP 19528
+                now = time.time()
+                if now - last_net_check >= 3.0:
+                    last_net_check = now
+                    self._refresh_wifi_routes()
             except Exception:
                 pass

@@ -643,6 +643,31 @@ class MemoryGraphStore:
             conn.commit()
             return cur.rowcount > 0
 
+    def update_reminder(
+        self,
+        rem_id: int,
+        due_at: Optional[float] = None,
+        content: Optional[str] = None,
+        repeat_rule: Optional[str] = None,
+    ) -> Optional[ReminderItem]:
+        """更新已有待触发提醒（例如群消息通知会议改期时原地更新，避免重复冲突闹钟）。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (int(rem_id),)).fetchone()
+            if not row:
+                return None
+            new_due = float(due_at) if due_at is not None else float(row["due_at"])
+            new_content = (content or "").strip() if content is not None else str(row["content"])
+            new_rep = repeat_rule if repeat_rule in ("once", "daily", "weekly") else str(row["repeat_rule"])
+            conn.execute(
+                "UPDATE reminders SET content = ?, due_at = ?, repeat_rule = ?, status = 'pending' WHERE id = ?",
+                (new_content, new_due, new_rep, int(rem_id)),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM reminders WHERE id = ?", (int(rem_id),)).fetchone()
+        item = self._row_to_reminder(updated)
+        self.log(f"[定时提醒] 已自动改期更新 #{item.id}（{item.due_str()} / {item.repeat_rule}）: {item.content}")
+        return item
+
     def _row_to_reminder(self, r: sqlite3.Row) -> ReminderItem:
         return ReminderItem(
             id=int(r["id"]),

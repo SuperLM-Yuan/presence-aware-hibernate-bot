@@ -112,6 +112,8 @@ def make_handler(svc: LumoBackendService, win_holder: dict):
                 return self._send_json({"windows": svc.list_desktop_windows()})
             if path == "/api/gpu/status":
                 return self._send_json(svc.probe_gpu_accel())
+            if path == "/api/ambient":
+                return self._send_json(svc.get_ambient_state())
             if path == "/api/camera/frame":
                 jpg = svc.get_latest_camera_jpeg()
                 if not jpg:
@@ -242,6 +244,12 @@ def make_handler(svc: LumoBackendService, win_holder: dict):
                 return self._send_json(svc.resolve_confirm(str(body.get("id") or ""), bool(body.get("approved", False))))
             if path == "/api/gpu/install_cuda":
                 return self._send_json(svc.install_cuda_ocr_async())
+            if path == "/api/ambient/analyze_now":
+                return self._send_json(svc.ambient_analyze_now(str(body.get("hint") or "")))
+            if path == "/api/ambient/approve":
+                return self._send_json(svc.ambient_approve_proposal(str(body.get("id") or "")))
+            if path == "/api/ambient/dismiss":
+                return self._send_json(svc.ambient_dismiss_proposal(str(body.get("id") or "")))
             if path == "/api/logs/clear":
                 with svc._logs_lock:
                     svc._logs.clear()

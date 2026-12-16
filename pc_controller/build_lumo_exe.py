@@ -72,6 +72,7 @@ def build_exe() -> pathlib.Path:
         "--hidden-import", "body_protocol",
         "--hidden-import", "memory_graph",
         "--hidden-import", "screen_guard",
+        "--hidden-import", "ambient_observer",
         "--hidden-import", "computer_use",
         "--hidden-import", "edge_tts",
         # 打包现代前端资源与专属品牌图标
