@@ -2220,7 +2220,7 @@ class AiVoiceGateway:
             _fg_desc = f"「{_fg_now.title[:30]}」({_fg_now.process_name})" if _fg_now else "未知窗口"
             pc_tool_sys = (
                 f"【已开启控电脑能力】你当前拥有实时操控用户 Windows 电脑的完整权限（前台窗口：{_fg_desc}）。\n"
-                "- 若用户只是正常聊天或提问，直接自然简短口语回复；\n"
+                "- 若用户只是正常聊天、吐槽、感叹、开玩笑或提问（如“好你嘛/又好了/算了/哈哈”），必须直接用自然口语回复，严禁输出 [[PC_ACT: ...]]！\n"
                 "- 若用户在指挥你操作电脑（点页面按钮/弹窗如不保存/取消/确定、开关软件、登录、输入文本、切窗口等，"
                 "无论多口语、是否在纠错、或包含语音同音错字如“晚间=软件/卧的=Word/打个=打开”），"
                 "严禁说你不能操作电脑或让用户去开开关！请只输出唯一一行指令（不要加多余解释）：\n"
@@ -2233,6 +2233,12 @@ class AiVoiceGateway:
         if self.voiceprint.is_enrolling():
             return
         m_pc_act = re.search(r"\[\[PC_ACT:\s*(.+?)\]\]", reply or "", flags=re.S) if (self.computer_ctrl is not None and self.computer_ctrl.enabled) else None
+        _noop_pc_cmds = {"", "无", "无操作", "无需操作", "无需任何操作", "不操作", "不需要操作", "none", "null", "n/a", "noop"}
+        if m_pc_act:
+            pc_cmd = m_pc_act.group(1).strip().splitlines()[0].strip()
+            if pc_cmd.lower().strip(' 。！!.,') in _noop_pc_cmds or len(pc_cmd) < 2:
+                reply = re.sub(r"\[\[PC_ACT:.*?\]\]", "", reply or "", flags=re.S).strip() or "我在呢，刚才没做对的话直接告诉我怎么改就行！"
+                m_pc_act = None
         if m_pc_act:
             pc_cmd = m_pc_act.group(1).strip().splitlines()[0].strip()
             self.log(f"[Lumo大脑]{prefix}({dt:.1f}s) 主模型语义转派控电脑 -> {pc_cmd}")

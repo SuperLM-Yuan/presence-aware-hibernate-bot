@@ -295,6 +295,7 @@ class LumoBackendService:
             gpu_ocr_enabled=bool(self.cfg.get("computer_gpu_ocr", False)),
             local_vlm_enabled=bool(self.cfg.get("computer_local_vlm_enabled", False)),
             local_vlm_model=str(self.cfg.get("computer_local_vlm_model", "") or ""),
+            local_vlm_url=self._resolve_local_engine_url(self.cfg),
             visual_max_steps=max(4, min(25, int(self.cfg.get("computer_visual_max_steps", 12) or 12))),
         )
         self.ai.attach_v2_brain(
@@ -546,6 +547,7 @@ class LumoBackendService:
             gpu_ocr_enabled=bool(cfg_snap.get("computer_gpu_ocr", False)),
             local_vlm_enabled=bool(cfg_snap.get("computer_local_vlm_enabled", False)),
             local_vlm_model=str(cfg_snap.get("computer_local_vlm_model", "") or ""),
+            local_vlm_url=self._resolve_local_engine_url(cfg_snap),
             visual_max_steps=max(4, min(25, int(cfg_snap.get("computer_visual_max_steps", 12) or 12))),
         )
         self.ambient.set_policy(
@@ -1417,8 +1419,23 @@ class LumoBackendService:
             "items": [{"idx": n.idx, "type": n.control_type, "name": n.name, "center": list(n.center)} for n in nodes],
         }
 
+    @staticmethod
+    def _resolve_local_engine_url(cfg: Dict[str, Any]) -> str:
+        eng = str(cfg.get("computer_local_engine") or "auto").strip().lower()
+        custom = str(cfg.get("computer_local_vlm_url") or "").strip().rstrip("/")
+        if eng == "lmstudio":
+            return "http://127.0.0.1:1234/v1"
+        if eng == "ollama":
+            return "http://127.0.0.1:11434/v1"
+        if eng == "custom" and custom:
+            return custom if custom.endswith("/v1") else f"{custom}/v1"
+        return custom or "http://127.0.0.1:11434/v1"
+
     def probe_gpu_accel(self) -> Dict[str, Any]:
-        return detect_gpu_accel_status(check_ollama=True)
+        cfg = self._snapshot_cfg()
+        eng = str(cfg.get("computer_local_engine") or "auto").strip().lower()
+        u = str(cfg.get("computer_local_vlm_url") or "").strip()
+        return detect_gpu_accel_status(check_ollama=True, local_engine=eng, local_url=u)
 
     # ---------------- 环境读屏自动记忆 & 智能日程箱 ----------------
     def _on_ambient_event(self, ev: str, data: Dict[str, Any]):

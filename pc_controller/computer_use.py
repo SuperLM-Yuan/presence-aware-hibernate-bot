@@ -79,8 +79,13 @@ _OCR_LOCK = threading.Lock()
 _GPU_STATUS_CACHE: Optional[Dict[str, Any]] = None
 
 
-def detect_gpu_accel_status(check_ollama: bool = True, ollama_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
-    """检测本机硬件加速能力（ONNX Runtime GPU Provider / NVIDIA CUDA / 本地 Ollama 视觉模型）。"""
+def detect_gpu_accel_status(
+    check_ollama: bool = True,
+    ollama_url: str = "http://127.0.0.1:11434",
+    local_engine: str = "auto",
+    local_url: str = "",
+) -> Dict[str, Any]:
+    """检测本机硬件加速能力（ONNX Runtime GPU Provider / NVIDIA CUDA / 本地 LM Studio / Ollama / 自定义引擎）。"""
     global _GPU_STATUS_CACHE
     providers: List[str] = []
     try:
@@ -102,14 +107,51 @@ def detect_gpu_accel_status(check_ollama: bool = True, ollama_url: str = "http:/
     ollama_online = False
     ollama_models: List[str] = []
     ollama_vision_models: List[str] = []
-    if check_ollama:
-        base = (ollama_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    local_backend = ""
+    local_vlm_base_url = ""
+    eng = (local_engine or "auto").strip().lower()
+
+    def _probe_openai_models(base_v1: str, label: str) -> bool:
+        nonlocal ollama_online, local_backend, local_vlm_base_url
+        u = base_v1.strip().rstrip("/")
+        if not u:
+            return False
+        if not u.endswith("/v1"):
+            u = f"{u}/v1"
+        try:
+            r = requests.get(f"{u}/models", timeout=0.9)
+            if r.status_code == 200:
+                items = r.json().get("data") or []
+                names = [
+                    str(it.get("id") or "").strip()
+                    for it in items
+                    if str(it.get("id") or "").strip()
+                    and not any(ek in str(it.get("id") or "").lower() for ek in ("embed", "bge-", "nomic-", "rerank"))
+                ]
+                ollama_online = True
+                local_backend = label
+                local_vlm_base_url = u
+                for nm in names:
+                    ollama_models.append(nm)
+                    nl = nm.lower()
+                    if any(k in nl for k in ("vl", "vision", "llava", "minicpm-v", "internvl", "ui-tars", "gemma-3", "gemma3", "llama3.2-vision", "moondream", "pixtral", "qwen2.5-vl", "qwen3-vl")):
+                        ollama_vision_models.append(nm)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _probe_ollama(base_raw: str) -> bool:
+        nonlocal ollama_online, local_backend, local_vlm_base_url
+        base = (base_raw or "http://127.0.0.1:11434").strip().rstrip("/")
         if base.endswith("/v1"):
             base = base[:-3]
         try:
-            r = requests.get(f"{base}/api/tags", timeout=1.2)
+            r = requests.get(f"{base}/api/tags", timeout=0.9)
             if r.status_code == 200:
                 ollama_online = True
+                local_backend = "Ollama"
+                local_vlm_base_url = f"{base}/v1"
                 for item in (r.json().get("models") or []):
                     nm = str(item.get("name") or "").strip()
                     if not nm:
@@ -118,8 +160,26 @@ def detect_gpu_accel_status(check_ollama: bool = True, ollama_url: str = "http:/
                     nl = nm.lower()
                     if any(k in nl for k in ("vl", "vision", "llava", "minicpm-v", "internvl", "ui-tars", "gemma3", "llama3.2-vision", "moondream", "pixtral")):
                         ollama_vision_models.append(nm)
+                return True
         except Exception:
             pass
+        return False
+
+    if check_ollama:
+        if eng == "lmstudio":
+            _probe_openai_models(local_url or "http://127.0.0.1:1234/v1", "LM Studio")
+        elif eng == "ollama":
+            _probe_ollama(local_url or ollama_url)
+        elif eng == "custom":
+            if local_url.strip():
+                if not _probe_openai_models(local_url, "自定义本地服务"):
+                    _probe_ollama(local_url)
+        else:
+            # auto: 先探 LM Studio (1234)，再探 Ollama (11434)，再探用户填过的自定义端口
+            if not _probe_openai_models("http://127.0.0.1:1234/v1", "LM Studio"):
+                if not _probe_ollama(ollama_url):
+                    if local_url.strip() and "1234" not in local_url and "11434" not in local_url:
+                        _probe_openai_models(local_url, "自定义本地服务")
 
     if has_ort_cuda:
         ocr_hint = "NVIDIA CUDA GPU 就绪"
@@ -141,6 +201,8 @@ def detect_gpu_accel_status(check_ollama: bool = True, ollama_url: str = "http:/
         "ollama_online": ollama_online,
         "ollama_models": ollama_models,
         "ollama_vision_models": ollama_vision_models,
+        "local_backend": local_backend,
+        "local_vlm_base_url": local_vlm_base_url,
     }
     _GPU_STATUS_CACHE = info
     return info
@@ -2178,6 +2240,7 @@ class DualTrackComputerController:
 
         step_history: List[str] = []
         recent_click_sigs: List[str] = []
+        stagnant_turns = 0
         any_action_done = False
 
         ks_ctx = (
@@ -2310,7 +2373,11 @@ class DualTrackComputerController:
                 use_local_vlm = bool(self.local_vlm_enabled and self.local_vlm_model and self.local_vlm_url)
                 call_targets = []
                 if use_local_vlm:
-                    call_targets.append(("本地GPU", self.local_vlm_url, self.local_vlm_model, "ollama", 14))
+                    eff_local_url = self.local_vlm_url
+                    # 若用户开了本地 LM Studio 且配置里仍是默认 Ollama 地址，自动切到 LM Studio (127.0.0.1:1234/v1)！
+                    if "11434" in eff_local_url and _GPU_STATUS_CACHE and _GPU_STATUS_CACHE.get("local_backend") == "LM Studio":
+                        eff_local_url = _GPU_STATUS_CACHE.get("local_vlm_base_url") or "http://127.0.0.1:1234/v1"
+                    call_targets.append(("本地GPU", eff_local_url, self.local_vlm_model, "lm-studio", 14))
                 call_targets.append(("云端", base_url, model, api_key, 30))
 
                 # 本轮执行状态
@@ -2368,8 +2435,8 @@ class DualTrackComputerController:
                         stop_streaming_turn = True
                         return
 
-                    # 限制单轮最多连贯执行 4 条动作，防止盲跑
-                    if len(turn_executed) >= 4:
+                    # 限制单轮最多连贯执行 6 条动作（允许 click -> type 标题 -> press enter -> type 正文 -> press ctrl+s 一气呵成）
+                    if len(turn_executed) >= 6:
                         stop_streaming_turn = True
                         return
 
@@ -2465,7 +2532,11 @@ class DualTrackComputerController:
                             desc = f"press {'+'.join(cmd.keys)}"
                             turn_executed.append((v, desc, ""))
                             self.log(f"[视觉DSL][⚡即时执行] {desc}")
-                            if any(k in ("enter", "f4", "tab") for k in cmd.keys):
+                            # 仅在真正切换窗口/关闭程序的热键时终止本轮流；
+                            # 在文档输入场景中 `press enter` 只是文本换行，绝不能掐断紧跟在后面的整篇正文！
+                            ks_low = [k.lower() for k in cmd.keys]
+                            is_win_switch = ("f4" in ks_low) or ("alt" in ks_low and "tab" in ks_low)
+                            if is_win_switch:
                                 stop_streaming_turn = True
                             else:
                                 time.sleep(0.06)
@@ -2520,7 +2591,7 @@ class DualTrackComputerController:
                                 ],
                             }
                         ],
-                        "max_tokens": 240,
+                        "max_tokens": 680,
                         "temperature": 0.0,
                         "stream": True,
                     }
@@ -2680,6 +2751,22 @@ class DualTrackComputerController:
                 step_history.append(step_log)
                 self.log(f"[视觉DSL] {step_log}")
 
+                # 无进展死循环熔断：连续 3 轮执行了动作但窗口标题未变且画面变化 <0.35%，立刻安全停止防空转！
+                if (not title_changed) and diff_pct < 0.35:
+                    stagnant_turns += 1
+                    if stagnant_turns >= 3:
+                        dt = int((time.time() - t0) * 1000)
+                        self.log(f"[视觉DSL][无进展熔断] 连续 {stagnant_turns} 轮画面无变化，已自动安全停止")
+                        return ControlResult(
+                            False,
+                            f"连续 {stagnant_turns} 步操作后画面没有继续变化，已自动停止，你可以再告诉我下一步怎么做。",
+                            track="无进展熔断",
+                            risk_level="L2",
+                            elapsed_ms=dt,
+                        )
+                else:
+                    stagnant_turns = 0
+
                 # 物理铁证秒验真（WPS 打开文档 / 返回首页直接秒收尾，省去再跑一轮云端）
                 is_multi_goal = any(k in clean_goal for k in ("然后", "并且", "接着", "再打开", "并打开", "再点", "并点"))
                 last_verb, _last_desc, last_mname = turn_executed[-1]
@@ -2764,14 +2851,13 @@ class DualTrackComputerController:
             '2. move_window_monitor: {"target":"微信","destination":"primary|secondary|portrait|landscape|left|right|other","snap":"|left_half|right_half|top_half|bottom_half|maximize"}（用户提到“右半屏/左半屏/最大化”时 snap 必须填对应英文值！）\n'
             '3. arrange_window: {"target":"微信","layout":"maximize|minimize|restore|shrink|left_half|right_half|top_half|bottom_half|center|close"}（“缩小窗口/缩小页面/取消最大化”用 shrink；“关闭/关掉/退出软件”用 close）\n'
             '4. open_url: {"url":"https://..."}（仅用于明确打开网页或搜索，不用于打开本地软件）\n'
-            '5. gui_visual_act: {"instruction":"回到首页"}（在当前打开的软件界面内部看图操作：回到首页/打开第N个文件/点击云文档/随便放首歌/回答界面里有什么文件！）\n'
-            '6. click_uia: {"target_name":"按钮文字"}\n'
-            '7. type_text: {"text":"要输入的文字"}\n'
-            '8. hotkey: {"keys":["ctrl","w"]}\n'
-            '9. set_volume: {"percent":10}（精确设置音量 0~100%，如“调到5%”填 5，“调到最大”填 100）\n'
-            '10. media: {"key":"vol_up|vol_down|vol_mute|media_play_pause|media_next|media_prev","repeat":4}\n'
-            '11. scroll: {"delta":-5}\n'
-            '12. wait: {"ms":500}\n'
+            '5. gui_visual_act: {"instruction":"新建空白Word文档并写入《出师表》"}（【铁律】凡是软件内部操作：新建文档并写文字、回到首页、打开第N个文件、点击弹窗/按钮、登录账号、播放歌曲、回答界面里有什么，必须使用 gui_visual_act 睁眼看图操作！严禁不看屏幕盲猜 hotkey(["ctrl","n"]) + type_text 往空气里打字！）\n'
+            '6. click_uia: {"target_name":"按钮文字"}（仅用于确定已在当前屏幕可见的简单按钮，如“取消”“不保存”）\n'
+            '7. hotkey: {"keys":["ctrl","w"]}（仅用于确定性全局/关闭快捷键如 ctrl+w / win+d，禁止用于新建文档）\n'
+            '8. set_volume: {"percent":10}（精确设置音量 0~100%，如“调到5%”填 5，“调到最大”填 100）\n'
+            '9. media: {"key":"vol_up|vol_down|vol_mute|media_play_pause|media_next|media_prev","repeat":4}\n'
+            '10. scroll: {"delta":-5}\n'
+            '11. wait: {"ms":500}\n'
             '如果这不是电脑操作指令（只是普通聊天），输出：{"is_pc_action": false, "actions": []}\n'
             '如果是电脑操作指令，按用户要求的先后顺序输出所有步骤（最多 8 步，自动忽略口误重复词）：{"is_pc_action": true, "actions": [{"kind":"...","summary":"简短中文动作描述","params":{...}}]}'
         )
@@ -2866,6 +2952,16 @@ class DualTrackComputerController:
                     allow_override_enable=allow_override_enable,
                 )
 
+            # 单句/复合应用内文档或界面交互（如“新建一个Word文档然后写一首出师表”）->
+            # 若当前前台已在相关软件，直接一步进睁眼流式视觉闭环，绝不走盲猜规划器浪费 3s 还往空气打字！
+            in_app_create_write = (
+                any(k in clean for k in ("新建", "写一", "写个", "写篇", "写首", "敲一", "输入"))
+                and any(k in clean for k in ("文档", "文章", "诗", "表", "报告", "总结", "日记", "文字", "表格", "ppt", "word"))
+            )
+            if fg and fg.allowed and in_app_create_write and fg.process_name in ("wps.exe", "wpsoffice.exe", "winword.exe", "notepad.exe", "code.exe"):
+                act = ControlAction("gui_visual_act", clean, {"instruction": clean}, risk_level="L2", track="视觉闭环Agent")
+                return self.execute_action(act, allow_override_enable=allow_override_enable)
+
             # 单句明确界面内操作（无多步连词）-> 直接进整页视觉闭环 Agent
             in_app_nav_cues = (
                 "首页", "主页", "返回", "回到", "页面", "标签", "左上", "右上", "左下", "右下",
@@ -2890,7 +2986,25 @@ class DualTrackComputerController:
 
             steps = self.plan_with_llm(clean)
             if steps:
-                return self._execute_action_batch(steps, track_tag=f"Agent多步({len(steps)}步)", allow_override_enable=allow_override_enable)
+                # 代码级硬守卫：严禁盲猜规划器不看屏幕直接发 type_text 或新建类快捷键(ctrl+n)往空气里打字！
+                # 保留前面所有确定性系统步骤（如先打开 WPS / 调音量），从第一个盲猜应用内操作起统一升级为睁眼 gui_visual_act！
+                safe_steps: List[ControlAction] = []
+                upgraded_visual = False
+                for st in steps:
+                    is_blind_new = (
+                        st.kind == "hotkey"
+                        and [str(k).lower() for k in (st.params.get("keys") or [])] in (["ctrl", "n"], ["ctrl", "s"])
+                    )
+                    if st.kind == "type_text" or is_blind_new:
+                        safe_steps.append(
+                            ControlAction("gui_visual_act", clean, {"instruction": clean}, risk_level="L2", track="视觉闭环Agent")
+                        )
+                        upgraded_visual = True
+                        break
+                    safe_steps.append(st)
+                if upgraded_visual:
+                    self.log("[控电脑] 检测到应用内新建/输入操作，已自动升级为睁眼流式视觉闭环执行（禁止盲敲）")
+                return self._execute_action_batch(safe_steps, track_tag=f"Agent多步({len(safe_steps)}步)", allow_override_enable=allow_override_enable)
 
             # 兜底：若当前前景窗口已授权，交由整页视觉闭环流式 Agent 完成
             if fg and fg.allowed:

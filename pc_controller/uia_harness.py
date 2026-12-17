@@ -552,7 +552,7 @@ def parse_dsl_line(line: str) -> Optional[LineDSLCommand]:
     if low.startswith(("thought:", "思考:", "思考：", "note:", "说明:", "说明：")):
         return None
 
-    m_verb = re.match(r"^([A-Za-z_]+)(?:\s+(.*))?$", s)
+    m_verb = re.match(r"^([A-Za-z_]+)(?:\s+(.*))?$", s, flags=re.S)
     if not m_verb:
         return None
     verb = m_verb.group(1).lower()
@@ -575,15 +575,17 @@ def parse_dsl_line(line: str) -> Optional[LineDSLCommand]:
     verb = alias.get(verb, verb)
 
     if verb in ("click", "double", "right"):
-        toks = rest.replace(",", " ").split()
+        # 兼容 `click #N`、`click 500 500` 以及偶发的 `click @(500,500)`
+        cleaned_rest = re.sub(r"@?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*\)", r"\1 \2", rest)
+        toks = cleaned_rest.replace(",", " ").split()
         mid, x, y = _parse_mark_or_xy(toks)
         if mid is None and (x is None or y is None):
             return None
         return LineDSLCommand(verb=verb, mark_id=mid, x=x, y=y, raw=s)
 
     if verb == "type":
-        # 支持 `type #7 "hello"` 或 `type "hello"`
-        m_ref = re.match(r"^(#?\[\d+\]|#\d+)\s+(.*)$", rest)
+        # 支持 `type #7 "hello"` 或 `type "多行\n文本"`
+        m_ref = re.match(r"^(#?\[\d+\]|#\d+)\s+(.*)$", rest, flags=re.S)
         mid = None
         txt_part = rest
         if m_ref:
@@ -684,11 +686,37 @@ def parse_json_fallback(full_text: str) -> List[LineDSLCommand]:
 
 
 class StreamingLineBuffer:
-    """SSE 文本流按行切分器：每收到一个换行符立即吐出完整单行。"""
+    """引号感知的 SSE 文本流切分器：
+    - 普通单行命令（click/press/open/...）一收到 `\n` 立刻吐出执行；
+    - 多行带引号文本命令（如 `type "出师表\n先帝创业未半..."`）在引号未闭合前，
+      不因文本内部 `\n` 提前截断，直到引号闭合后再遇 `\n` 或流结束一次性完整吐出！
+    """
+
+    _NEXT_CMD_LINE_RE = re.compile(
+        r"^(?:click|double|right|type|press|open|scroll|wait|say|done|fail)\b", re.I
+    )
 
     def __init__(self):
         self._buf = ""
         self.full_text_parts: List[str] = []
+
+    @staticmethod
+    def _has_unclosed_quote(chunk: str) -> bool:
+        s = chunk.lstrip()
+        if not re.match(r"^(?:type|say|done|fail)\b", s, re.I):
+            return False
+        in_q = False
+        esc = False
+        for ch in s:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_q = not in_q
+        return in_q
 
     def feed(self, delta: str) -> List[str]:
         if not delta:
@@ -697,8 +725,35 @@ class StreamingLineBuffer:
         self._buf += delta
         lines: List[str] = []
         while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            lines.append(line)
+            idx = self._buf.find("\n")
+            cand = self._buf[:idx]
+            rest = self._buf[idx + 1 :]
+            if self._has_unclosed_quote(cand) and len(cand) < 4000:
+                # 若剩余部分已经明显开始下一条 DSL 命令且模型忘了写闭合引号，自动补全并切分
+                next_line_head = rest.lstrip()
+                if next_line_head and self._NEXT_CMD_LINE_RE.match(next_line_head):
+                    lines.append(cand + '"')
+                    self._buf = rest
+                    continue
+                # 仍在多行字符串内部，暂不切分，等待后续闭合引号
+                # 检查 rest 中是否已经出现闭合后的换行
+                next_nl = self._buf.find("\n", idx + 1)
+                found_split = False
+                pos = idx
+                while next_nl != -1:
+                    cand2 = self._buf[:next_nl]
+                    if not self._has_unclosed_quote(cand2) or len(cand2) >= 4000:
+                        lines.append(cand2)
+                        self._buf = self._buf[next_nl + 1 :]
+                        found_split = True
+                        break
+                    pos = next_nl
+                    next_nl = self._buf.find("\n", pos + 1)
+                if not found_split:
+                    break
+            else:
+                lines.append(cand)
+                self._buf = rest
         return lines
 
     def flush(self) -> List[str]:
