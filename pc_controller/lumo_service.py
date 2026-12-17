@@ -809,20 +809,56 @@ class LumoBackendService:
 
     def calibrate_empty_seat(self, dev_id: str = "") -> Dict[str, Any]:
         tid = dev_id or self.primary_id
-        ch = self.link.send_json_to(tid, {"cmd": "calibrate_bg"})
-        if not ch:
-            ch = "ALL" if self.link.send_json_all({"cmd": "calibrate_bg"}) > 0 else ""
-        if ch:
-            self.log("[空座背景] 已通知设备在 5 秒后采集空座位背景，请暂时离开座位…")
-            return {"ok": True}
-        return {"ok": False, "error": "尚未连接到设备"}
+        if getattr(self, "_calib_running", False):
+            return {"ok": False, "error": "正在倒计时采集空座背景，请稍候…"}
+        self._calib_running = True
+        self.log("[空座背景] 请在 5 秒内暂时离开座位，正在倒计时采集空座位背景…")
+        self._emit("toast", {"title": "📷 准备采集空座背景", "message": "请在 5 秒内暂时离开座位，完成后会语音/弹窗提示"})
+
+        def _worker():
+            try:
+                for sec in (5, 4, 3, 2, 1):
+                    if not self._running:
+                        return
+                    if sec in (5, 3, 1):
+                        self.log(f"[空座背景] 倒计时 {sec} 秒…")
+                    time.sleep(1.0)
+                # 固件 link_manager.cpp 识别的精确指令名是 "calib_bg"
+                ch = self.link.send_json_to(tid, {"cmd": "calib_bg"})
+                if not ch:
+                    ch = "ALL" if self.link.send_json_all({"cmd": "calib_bg"}) > 0 else ""
+                if ch:
+                    # 等待板端主循环完成抓帧并写入 NVS (~0.6s) 后再播报完成提示
+                    time.sleep(0.6)
+                    self.log("[空座背景] ✅ 空座位背景采集完成并已保存到板端！现在离座会自动倒计时调暗/息屏。")
+                    self._emit("toast", {"title": "✅ 空座背景采集完成", "message": "可以回来坐下啦！现在离座会自动倒计时调暗与息屏"})
+                    try:
+                        self.ai.speak_proactive(
+                            "空座位背景采集完成啦，现在可以回来坐下咯。",
+                            icon="📷",
+                            open_followup_sec=0.0,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    self.log("[空座背景] ❌ 采集失败：尚未连接到设备")
+                    self._emit("toast", {"title": "采集失败", "message": "尚未连接到设备，请先确认 Wi-Fi 或蓝牙在线"})
+            finally:
+                self._calib_running = False
+
+        threading.Thread(target=_worker, daemon=True, name="lumo_calib_bg").start()
+        return {"ok": True}
 
     def sync_thresholds_to_devices(self):
         cfg = self._snapshot_cfg()
+        # 固件 link_manager.cpp 通过 "pc" 对象读取 dim_s / off_s / time / date
         payload = {
-            "cmd": "set_cfg",
-            "dim_sec": int(cfg.get("dim_sec", 30)),
-            "off_sec": int(cfg.get("off_sec", 120)),
+            "pc": {
+                "dim_s": max(5, int(cfg.get("dim_sec", 30) or 30)),
+                "off_s": max(15, int(cfg.get("off_sec", 120) or 120)),
+                "time": time.strftime("%H:%M"),
+                "date": time.strftime("%m-%d"),
+            }
         }
         self.link.send_json_all(payload)
 
@@ -846,7 +882,14 @@ class LumoBackendService:
             threading.Thread(target=self.disp.turn_off_monitors, daemon=True).start()
             return {"ok": True}
         if action == "wake":
-            self.disp.wake_and_restore("手动恢复原亮度")
+            if self.disp.is_dimmed or self.disp.is_screen_off:
+                self.disp.wake_and_restore("手动恢复原亮度")
+            else:
+                # 兜底：若上次异常退出导致显示器停留在 0%，手动点“恢复原亮度”仍可直接拉回舒适亮度
+                mons = self.disp.get_all_brightness()
+                if any(m.get("ok") and int(m.get("cur", 100)) <= 5 for m in mons):
+                    res = self.disp.set_all_brightness({m["idx"]: 75 for m in mons if m.get("ok")})
+                    self.log(f"[控屏] 手动兜底恢复显示器亮度至 75% | {res}")
             self.refresh_monitors()
             return {"ok": True}
         return {"ok": False, "error": f"未知操作 {action}"}
@@ -887,6 +930,7 @@ class LumoBackendService:
             self.log(f"[Wi-Fi发现] {dev_name}  {ip}" + (f" ({ssid_s})" if ssid_s else ""))
             self._persist_cfg()
             self._refresh_wifi_routes()
+            self.sync_thresholds_to_devices()
             self._emit("devices", self.list_devices_snapshot())
         elif (not from_udp) and ip and ip != "0.0.0.0" and int(msg.get("wst", 2)) == 2 and find_same_subnet_local_ip(ip):
             # 蓝牙上报板子已拿到同网段 IP -> 立刻拉起出站 TCP 19528 与定向 UDP 探测
@@ -1442,6 +1486,7 @@ class LumoBackendService:
 
     def _background_loop(self):
         last_net_check = 0.0
+        last_pc_sync = 0.0
         while self._running:
             time.sleep(0.5)
             try:
@@ -1454,5 +1499,9 @@ class LumoBackendService:
                 if now - last_net_check >= 3.0:
                     last_net_check = now
                     self._refresh_wifi_routes()
+                # 每 30 秒同步一次调暗/息屏阈值与当前时钟给小板
+                if now - last_pc_sync >= 30.0:
+                    last_pc_sync = now
+                    self.sync_thresholds_to_devices()
             except Exception:
                 pass
