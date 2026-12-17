@@ -309,6 +309,14 @@
     $("chk-prewarm").checked = c.computer_prewarm_ocr !== false;
     $("chk-gpu-ocr").checked = !!c.computer_gpu_ocr;
     $("chk-local-vlm").checked = !!c.computer_local_vlm_enabled;
+    if ($("sel-local-engine")) {
+      const eng = c.computer_local_engine || "auto";
+      $("sel-local-engine").value = eng;
+      if ($("in-local-url")) {
+        $("in-local-url").value = c.computer_local_vlm_url || "";
+        $("in-local-url").style.display = eng === "custom" ? "" : "none";
+      }
+    }
     $("in-local-vlm").value = c.computer_local_vlm_model || "";
     $("in-max-steps").value = c.computer_visual_max_steps ?? 12;
     $("in-wl").value = (st.screen_whitelist || []).join(", ");
@@ -537,7 +545,7 @@
       $("amb-model-pill").className = stats.active_model.startsWith("独立解耦") ? "pill ok" : "pill";
     }
     $("amb-status-bar").textContent =
-      `状态：${stats.last_status || "待机"}` + (stats.last_window && stats.last_window !== "-" ? ` · 最近窗口：${stats.last_window}` : "");
+      `状态：${stats.last_status || "待机"}` + (stats.last_window && stats.last_window !== "-" ? ` · 最近窗口：${stats.last_window}` : "") + ((stats.queue_pending || 0) > 0 ? ` · 队列待消化 ${stats.queue_pending} 帧` : "");
 
     const propEl = $("amb-prop-list");
     if (!props.length) {
@@ -628,15 +636,16 @@
   }
 
   async function probeGpu() {
-    $("accel-status").textContent = "正在检测本机 GPU / Ollama 状态…";
+    $("accel-status").textContent = "正在检测本机 GPU / LM Studio / Ollama 状态…";
     const info = await apiGet("/api/gpu/status");
     const vmodels = info.ollama_vision_models?.length ? info.ollama_vision_models : (info.ollama_models || []);
     if (vmodels.length) {
       $("dl-local-vlm").innerHTML = vmodels.map((m) => `<option value="${esc(m)}"></option>`).join("");
     }
+    const backend = info.local_backend || "LM Studio / Ollama";
     const olTxt = info.ollama_vision_models?.length
-      ? `Ollama 视觉模型: ${info.ollama_vision_models.slice(0, 2).join(", ")}`
-      : (info.ollama_online ? "Ollama 在线(未拉取视觉模型)" : "Ollama 未启动(走云端)");
+      ? `${backend} 视觉就绪: ${info.ollama_vision_models.slice(0, 2).join(", ")}`
+      : (info.ollama_online ? `${backend} 在线 (${(info.ollama_models || [])[0] || "已就绪"})` : "LM Studio / Ollama 未启动(走云端)");
     $("accel-status").textContent = `OCR: ${info.ocr_hint || "-"}  |  ${olTxt}`;
 
     const btn = $("btn-install-cuda");
@@ -663,14 +672,25 @@
     if (!ev.active) { closeModal("modal-vp"); return; }
     openModal("modal-vp");
     const col = ev.collected ?? 0;
-    const tgt = ev.target ?? 3;
+    const tgt = Math.max(1, ev.target ?? 3);
+    const titleEl = $("vp-modal-title");
+    if (titleEl) {
+      titleEl.textContent = tgt === 1 ? "追加主人声纹（再说 1 句）" : `主人声纹录入向导（共 ${tgt} 句）`;
+    }
     $("vp-ring-num").textContent = `${col} / ${tgt}`;
     $("vp-ring").classList.toggle("pulse", ev.stage === "recording" || ev.stage === "analyzing");
-    $("vp-prompt").textContent = ev.message || (ev.stage === "done" ? "主人声纹录入完成！" : `请对着机器人说出第 ${Math.min(col + 1, tgt)} 句话…`);
-    const steps = $("vp-steps").querySelectorAll(".vp-step");
-    steps.forEach((s, idx) => {
-      s.className = "vp-step" + (idx < col ? " done" : (idx === col ? " active" : ""));
-    });
+    $("vp-prompt").textContent = ev.message || (
+      ev.stage === "done"
+        ? "主人声纹录入完成！"
+        : (tgt === 1 ? "请对着机器人自然说出 1 句话，录完后会自动追加保存…" : `请对着机器人说出第 ${Math.min(col + 1, tgt)} 句话…`)
+    );
+    const stepsWrap = $("vp-steps");
+    if (stepsWrap) {
+      stepsWrap.innerHTML = Array.from({ length: tgt }, (_, idx) => {
+        const cls = "vp-step" + (idx < col ? " done" : (idx === col ? " active" : ""));
+        return (idx > 0 ? '<div class="vp-line"></div>' : "") + `<div class="${cls}">${idx + 1}</div>`;
+      }).join("");
+    }
     if (ev.stage === "done") {
       showToast("声纹录入完成", "Lumo 现在已经记住主人的声音啦！");
       setTimeout(() => { closeModal("modal-vp"); refreshState(); }, 1300);
@@ -979,6 +999,10 @@
     // PC & Screen Guard
     const savePcPolicy = async () => {
       const allowAll = $("seg-screen-mode").querySelector("button.active")?.dataset.val === "allow_all";
+      const localEng = $("sel-local-engine") ? $("sel-local-engine").value : "auto";
+      if ($("in-local-url")) {
+        $("in-local-url").style.display = localEng === "custom" ? "" : "none";
+      }
       await apiPost("/api/settings", {
         screen_read_enabled: $("chk-screen-read").checked,
         screen_allow_all: allowAll,
@@ -987,6 +1011,8 @@
         computer_prewarm_ocr: $("chk-prewarm").checked,
         computer_gpu_ocr: $("chk-gpu-ocr").checked,
         computer_local_vlm_enabled: $("chk-local-vlm").checked,
+        computer_local_engine: localEng,
+        computer_local_vlm_url: $("in-local-url") ? $("in-local-url").value.trim() : "",
         computer_local_vlm_model: $("in-local-vlm").value.trim(),
         computer_visual_max_steps: Number($("in-max-steps").value || 12),
       });
@@ -995,8 +1021,13 @@
     $("seg-screen-mode").querySelectorAll("button").forEach((b) => {
       b.onclick = () => { setSeg("seg-screen-mode", b.dataset.val); savePcPolicy(); };
     });
-    ["chk-screen-read", "chk-pc-use", "chk-l2-auto", "chk-prewarm", "chk-gpu-ocr", "chk-local-vlm", "in-local-vlm", "in-max-steps"].forEach((id) => {
-      $(id).onchange = savePcPolicy;
+    ["chk-screen-read", "chk-pc-use", "chk-l2-auto", "chk-prewarm", "chk-gpu-ocr", "chk-local-vlm", "sel-local-engine", "in-local-url", "in-local-vlm", "in-max-steps"].forEach((id) => {
+      if ($(id)) {
+        $(id).onchange = async () => {
+          await savePcPolicy();
+          if (id === "sel-local-engine" || id === "in-local-url") probeGpu();
+        };
+      }
     });
 
     // Ambient Screen Observer Controls

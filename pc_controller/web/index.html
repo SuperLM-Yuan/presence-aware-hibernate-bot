@@ -554,9 +554,16 @@
                 </label>
                 <label class="toggle-inline">
                   <input type="checkbox" class="switch" id="chk-local-vlm" />
-                  <span>本地 Ollama 视觉:</span>
+                  <span>本地视觉引擎:</span>
                 </label>
-                <input type="text" id="in-local-vlm" list="dl-local-vlm" placeholder="qwen2.5vl:7b" style="width:140px" />
+                <select id="sel-local-engine" style="width:155px">
+                  <option value="auto">自动探测 (LM Studio/Ollama)</option>
+                  <option value="lmstudio">LM Studio (1234)</option>
+                  <option value="ollama">Ollama (11434)</option>
+                  <option value="custom">自定义 (Strata / vLLM)</option>
+                </select>
+                <input type="text" id="in-local-url" placeholder="http://127.0.0.1:1234/v1" style="width:185px;display:none" />
+                <input type="text" id="in-local-vlm" list="dl-local-vlm" placeholder="模型名 (留空自动)" style="width:140px" />
                 <datalist id="dl-local-vlm">
                   <option value="qwen2.5vl:7b"></option>
                   <option value="qwen2.5vl:3b"></option>
@@ -565,7 +572,7 @@
                 <button class="btn btn-sm" id="btn-probe-gpu">检测算力</button>
                 <button class="btn btn-sm btn-accent" id="btn-install-cuda" style="display:none">一键装 CUDA</button>
               </div>
-              <div class="accel-status" id="accel-status">正在检测本机 GPU / Ollama 状态…</div>
+              <div class="accel-status" id="accel-status">正在检测本机 GPU / LM Studio / Ollama 状态…</div>
             </div>
 
             <!-- 环境读屏自动感知控制卡（四级漏斗：差分取字 → 记忆星图 & 待确认日程） -->
@@ -633,7 +640,7 @@
                   </datalist>
                 </label>
                 <label class="field flex-1">
-                  <span>独立 API Key（清空即刻回退主模型；Ollama 免填）</span>
+                  <span>独立 API Key（清空即刻回退主模型；本地模型免填）</span>
                   <input type="password" id="in-amb-key" placeholder="留空 = 自动跟随主聊天模型" />
                 </label>
                 <button class="btn btn-sm self-end" id="btn-save-amb-llm">保存模型</button>
@@ -748,7 +755,7 @@
   <div class="modal-mask" id="modal-vp">
     <div class="modal-card vp-modal">
       <div class="modal-head">
-        <h3>主人声纹录入向导</h3>
+        <h3 id="vp-modal-title">主人声纹录入向导</h3>
         <button class="btn-icon" id="btn-vp-close">✕</button>
       </div>
       <div class="modal-body center-col">

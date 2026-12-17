@@ -23,7 +23,14 @@ import threading
 import time
 import wave
 
+from typing import Optional
 import requests
+try:
+    from uia_harness import EarlyTranscriber
+    HAS_EARLY_ASR = True
+except Exception:
+    EarlyTranscriber = None
+    HAS_EARLY_ASR = False
 try:
     import psutil
     _HAS_PSUTIL = True
@@ -547,6 +554,9 @@ class AiVoiceGateway:
         self._asr_model = None
         self._asr_model_name = ""
         self._asr_lock = threading.Lock()
+        self._asr_infer_lock = threading.Lock()
+        self._early_asr_lock = threading.Lock()
+        self._early_asr_handles = {}  # (ip, round(seg_start_t, 3)) -> EarlyTranscriptHandle
         self._asr_cool_until = 0.0
 
         self._history = []      # 共享对话上下文
@@ -1060,9 +1070,25 @@ class AiVoiceGateway:
                         if len(mic_buf) == 0:
                             mic_start_t = time.time()
                             c._prewarmed_this_seg = False
+                            if HAS_EARLY_ASR and not self.voiceprint.is_enrolling():
+                                _msz = self.get_cfg().get('asr_model', 'base')
+                                c._early_asr = EarlyTranscriber(
+                                    transcribe_fn=lambda b, _m=_msz: self._transcribe_pcm_early(b, _m),
+                                    sample_rate=16000,
+                                    pause_ms=280,
+                                )
+                            else:
+                                c._early_asr = None
                         if len(mic_buf) < 16000 * 2 * 12:
                             mic_buf.extend(payload)
                         c.mic_bytes += len(payload)
+                        _ea = getattr(c, '_early_asr', None)
+                        if _ea is not None:
+                            _can_early = (self._asr_model is not None) and (not self.voiceprint.is_enrolling()) and (not self._busy)
+                            try:
+                                _ea.feed(payload, lambda: bytes(mic_buf), allow_start=_can_early)
+                            except Exception:
+                                pass
                         nowt = time.time()
                         c.in_speech = True
                         c.last_mic_rx_t = nowt
@@ -1120,6 +1146,14 @@ class AiVoiceGateway:
                                     pass
                             if self.voiceprint.is_enrolling() and seg_start_t >= self.voiceprint.enroll_accept_after():
                                 self.voiceprint.notify_stage("analyzing", f"{dur:.1f}s")
+                            _ea_obj = getattr(c, '_early_asr', None)
+                            _ea_handle = _ea_obj.finish() if _ea_obj is not None else None
+                            c._early_asr = None
+                            if _ea_handle is not None:
+                                with self._early_asr_lock:
+                                    if len(self._early_asr_handles) > 12:
+                                        self._early_asr_handles.clear()
+                                    self._early_asr_handles[(c.ip, round(float(seg_start_t), 3))] = _ea_handle
                             try:
                                 self._audio_q.put_nowait((c.ip, c.name, pcm_copy, gaze_snap, seg_start_t))
                                 gtxt = f"，注视峰值 {gaze_snap.best_look}%" if (gaze_snap and gaze_snap.valid) else ""
@@ -1127,6 +1161,10 @@ class AiVoiceGateway:
                             except queue.Full:
                                 self.log(f"[语音][{c.name}] 识别队列满，丢弃这一段")
                         else:
+                            _ea_obj = getattr(c, '_early_asr', None)
+                            if _ea_obj is not None:
+                                _ea_obj.reset()
+                                c._early_asr = None
                             if self.voiceprint.is_enrolling() and seg_start_t >= self.voiceprint.enroll_accept_after() and dur >= 0.12:
                                 self.voiceprint.notify_rejected(f"这段太短了（{dur:.2f}s），请说一句完整的话")
                             self.log(f"[语音][{c.name}] 语音段过短（{dur:.2f}s < 0.45s），已丢弃")
@@ -1284,8 +1322,25 @@ class AiVoiceGateway:
                 self.on_status(f"语音识别已就绪 (CPU / {model_size})", "green")
                 return m
 
+    def _transcribe_pcm_early(self, pcm_bytes: bytes, model_size: str) -> Optional[str]:
+        """非阻塞抢跑转录：仅当本地模型已就绪且推理锁空闲时运行，绝不阻塞主 ASR 队列。"""
+        if self._asr_model is None:
+            return None
+        if not self._asr_infer_lock.acquire(blocking=False):
+            return None
+        try:
+            return self._transcribe_pcm_unlocked(pcm_bytes, self._asr_model)
+        except Exception:
+            return None
+        finally:
+            self._asr_infer_lock.release()
+
     def _transcribe_pcm(self, pcm_bytes: bytes, model_size: str) -> str:
         model = self._ensure_asr(model_size)
+        with self._asr_infer_lock:
+            return self._transcribe_pcm_unlocked(pcm_bytes, model)
+
+    def _transcribe_pcm_unlocked(self, pcm_bytes: bytes, model) -> str:
         # 直接把 16kHz/16bit/单声道 PCM 转成 float32 numpy 数组喂给模型。
         # 不走 pcm->wav->av 解码这条路：av 13.x 去掉了 metadata_errors 参数，
         # faster-whisper 仍在传它，会抛 "open() got an unexpected keyword argument 'metadata_errors'"。
@@ -1791,13 +1846,25 @@ class AiVoiceGateway:
                         continue
 
                 t0 = time.time()
-                text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
+                _ea_h = None
+                with self._early_asr_lock:
+                    _ea_h = self._early_asr_handles.pop((ip, round(float(seg_start_t), 3)), None)
+                _hit_early = False
+                text = ""
+                if _ea_h is not None:
+                    _et, _ew_ms = _ea_h.take(timeout_s=1.8)
+                    if _et:
+                        text = _et
+                        _hit_early = True
+                if not text:
+                    text = self._transcribe_pcm(pcm_bytes, cfg.get("asr_model", "base"))
                 dt = time.time() - t0
 
                 if not text:
                     self.log(f"[ASR][{name}] ({dt:.1f}s) 没识别出文字（说话太轻/噪音/模型未就绪），已忽略")
                     continue
-                self.log(f"[ASR][{name}] ({dt:.1f}s) 听到: {text}")
+                _ea_tag = "⚡抢跑命中 " if _hit_early else ""
+                self.log(f"[ASR][{name}] {_ea_tag}({dt:.1f}s) 听到: {text}")
 
                 # 幻觉前置过滤
                 norm = re.sub(r"[\s，。！？,.!?、]+", "", text)
@@ -2147,12 +2214,51 @@ class AiVoiceGateway:
         tag = " [授权读屏]" if screen_sys else (" [附照片]" if jpg_bytes else "")
         self.on_chat("user", f"{prefix}{query}{tag}")
 
-        combined_sys = "\n\n".join(x for x in (screen_sys, extra_hint) if x)
+        pc_tool_sys = ""
+        if self.computer_ctrl is not None and self.computer_ctrl.enabled:
+            _fg_now = self.screen_guard.get_foreground_window() if self.screen_guard is not None else None
+            _fg_desc = f"「{_fg_now.title[:30]}」({_fg_now.process_name})" if _fg_now else "未知窗口"
+            pc_tool_sys = (
+                f"【已开启控电脑能力】你当前拥有实时操控用户 Windows 电脑的完整权限（前台窗口：{_fg_desc}）。\n"
+                "- 若用户只是正常聊天、吐槽、感叹、开玩笑或提问（如“好你嘛/又好了/算了/哈哈”），必须直接用自然口语回复，严禁输出 [[PC_ACT: ...]]！\n"
+                "- 若用户在指挥你操作电脑（点页面按钮/弹窗如不保存/取消/确定、开关软件、登录、输入文本、切窗口等，"
+                "无论多口语、是否在纠错、或包含语音同音错字如“晚间=软件/卧的=Word/打个=打开”），"
+                "严禁说你不能操作电脑或让用户去开开关！请只输出唯一一行指令（不要加多余解释）：\n"
+                "[[PC_ACT: <整理清晰后的中文电脑操作指令>]]"
+            )
+        combined_sys = "\n\n".join(x for x in (screen_sys, pc_tool_sys, extra_hint) if x)
         t0 = time.time()
         reply = self._call_llm(query, jpg_bytes, cfg, extra_system=combined_sys)
         dt = time.time() - t0
         if self.voiceprint.is_enrolling():
             return
+        m_pc_act = re.search(r"\[\[PC_ACT:\s*(.+?)\]\]", reply or "", flags=re.S) if (self.computer_ctrl is not None and self.computer_ctrl.enabled) else None
+        _noop_pc_cmds = {"", "无", "无操作", "无需操作", "无需任何操作", "不操作", "不需要操作", "none", "null", "n/a", "noop"}
+        if m_pc_act:
+            pc_cmd = m_pc_act.group(1).strip().splitlines()[0].strip()
+            if pc_cmd.lower().strip(' 。！!.,') in _noop_pc_cmds or len(pc_cmd) < 2:
+                reply = re.sub(r"\[\[PC_ACT:.*?\]\]", "", reply or "", flags=re.S).strip() or "我在呢，刚才没做对的话直接告诉我怎么改就行！"
+                m_pc_act = None
+        if m_pc_act:
+            pc_cmd = m_pc_act.group(1).strip().splitlines()[0].strip()
+            self.log(f"[Lumo大脑]{prefix}({dt:.1f}s) 主模型语义转派控电脑 -> {pc_cmd}")
+            res_pc = None
+            try:
+                res_pc = self.computer_ctrl.handle_natural_instruction(pc_cmd, force_agent=True)
+            except Exception as _ep:
+                self.log(f"[控电脑] 语义转派执行异常: {_ep}")
+            if res_pc is not None:
+                ok_pc = bool(res_pc.ok)
+                reply = res_pc.message or ("好啦！" if ok_pc else "刚刚没能完成这个操作")
+                self.log(f"[Lumo大脑]{prefix}语义控电脑完成(ok={ok_pc}): {reply}")
+                self.on_chat("ai", f"{prefix}{reply}")
+                if speak and c and c.connected:
+                    tts_say = "好啦！" if (ok_pc and len(reply) <= 42 and not any(k in pc_cmd for k in ("告诉我", "有什么", "哪些", "总结"))) else reply
+                    self._enqueue_tts(ip, tts_say, cfg, post_state=AI_ST_IDLE)
+                else:
+                    self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self._followup_until[ip] = time.time() + 18.0
+                return
         self.log(f"[AI]{prefix}({dt:.1f}s) 回复: {reply}")
         self.on_chat("ai", f"{prefix}{reply}")
 

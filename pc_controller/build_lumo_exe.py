@@ -74,6 +74,7 @@ def build_exe() -> pathlib.Path:
         "--hidden-import", "screen_guard",
         "--hidden-import", "ambient_observer",
         "--hidden-import", "computer_use",
+        "--hidden-import", "uia_harness",
         "--hidden-import", "edge_tts",
         # 打包现代前端资源与专属品牌图标
         "--add-data", f"{PC_DIR / 'web'}{sep}web",
