@@ -143,4 +143,36 @@
 - **现阶段（ESP32-S3 过渡板）原因**：ESP32-S3 受限于算力只能跑正脸检测，一旦低头看书/侧身敲代码就会丢人脸，只能靠“采集空座位照片做灰度差分”凑合维持在座。
 - **下一代硬件升级方案（`Lumo One` RK3588 NPU / `Lumo Dock` 手机 NPU）**：
   - **彻底取消手动采集空座背景**！升级高清镜头后，在本地 NPU 直接运行极轻量 **人体/上半身姿态检测（如 `YOLOv8n-pose` / `YOLOv11n-person`，RK3588 NPU 仅 ~8ms/帧）**，无论低头、侧身、趴桌还是光线昼夜变化，都能零校准 100% 区分“人还在坐着”与“空椅子”；
-  - 可选叠加低成本 **24GHz 毫米波微动人体存在雷达（如 HLK-LD2410B）**，即便夜间全黑关灯也能零误判实现人走息屏、落座秒亮。
+  - 可选叠加低成本 **24GHz 毫米波微动人体存在雷达（推荐 `HLK-LD2410C`，2.54mm 标准排针免转接）**，即便夜间全黑关灯也能零误判实现人走息屏、落座秒亮。
+
+---
+
+## 六、`v2.1` Harness Engineering 架构大升级（深度吸收 `freefall` & `MaxKB` 开源精华）
+
+在深度剖析开源标杆 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall)（语音+桌面视觉操控）与 [`1Panel-dev/MaxKB`](https://github.com/1Panel-dev/MaxKB)（企业级 Agent/RAG/MCP 编排）源码后，确立 Lumo `v2.1` 工程脚手架演进路线——**不依赖单一昂贵模型，通过底层工程架构把响应速度、操控精度与生态扩展力拉升一个代差**：
+
+### P0（本轮立即落地 `pc_controller` 公共大脑）
+1. **Windows 原生 UI Automation（UIA）控件树优先 + OCR 兜底**（借鉴 `freefall` `uia.rs` / `elements.py`）
+   - 在执行控电脑前优先通过 Windows 原生 `IUIAutomation` 提取当前前台窗口最多 150 个真实可交互控件（`#1 button "发送" @x,y`、`#7 field "搜索" @x,y`、`#12 row "文档名.docx" @x,y`），单步界面感知耗时从 `1000~8000ms` 降至 **`30~120ms`**；
+   - **天然硬件级隐私隔离**：遇到 `IsPassword` 密码框直接剔除整棵子树，密码绝不上传云端；
+   - **原生控件名精确匹配**：彻底解决 WPS/文件列表数不清第几个、图标按钮 OCR 认错字等问题；对自绘 Canvas / 游戏 / 纯图界面自动回退本地 GPU/CPU OCR。
+2. **视觉 ReAct 升级为「流式单行 DSL」边生成边执行**（借鉴 `freefall` `brain/prompt.py` & `brain/loop.py`）
+   - 废除“等待整坨 JSON 输出完毕再解析”的阻塞模式，改用极简纯文本单行指令流（`click #12` / `double #5` / `type "text"` / `press ctrl+s` / `open "微信"` / `wait 800` / `done "摘要"`）；
+   - 流式 SSE 只要收到换行符 `\n`，立刻校验安全门并执行该行，同时模型继续输出后续步骤——首动作延迟逼近首字延迟（TTFT），且彻底杜绝长回复 JSON 截断崩溃（保留旧 JSON 兜底兼容非流式/异常模型）。
+3. **本地 Whisper 抢跑转录（`EarlyTranscriber`）**（借鉴 `freefall` `audio/early.py`）
+   - 音频流进入本地 CUDA/CPU `faster-whisper` 阶段时，只要检测到说话后停顿 **280ms** 静音，立刻后台抢跑一次转录；若用户随后无续说，VAD 收尾瞬间直接零等待命中结果（硬省 `200~500ms`）；若用户继续开口则丢弃重算（本地算力零额外费用）。
+4. **应用专属操作小抄（`AppNotes`）+ 全局双击 `Esc` 急停**（借鉴 `freefall` `app_notes.py` & `killswitch.py`）
+   - 按进程名隔离维护简短操作记忆（`app_notes.json`，如 WPS 首页入口、微信/网易云常用操作习惯），仅该软件在前台时精准注入 Prompt，不污染全局上下文；
+   - 后台轻量监听双击 `Esc`（450ms 内连按两次），任意时刻瞬间中断视觉闭环并释放修饰键，安全兜底零失控。
+
+### P1（下一阶段个人 AI 助理护城河）
+5. **双向 MCP（Model Context Protocol）生态**（借鉴 `MaxKB` `tools/mcp.py` & `freefall` `mcp/`）
+   - **Lumo 作为 MCP Client**：标准化挂载外部开源 MCP Server（日历、邮箱、本地文件、Notion、浏览器自动化等），告别逐个硬编码工具；
+   - **Lumo 作为 MCP Server**：对外暴露 `lumo.speak` / `lumo.remind` / `lumo.memory_search` / `lumo.camera_snapshot`，让 VSCode / Cursor / Claude Code 等开发工具可直接协同桌上的咯莫。
+6. **记忆星图升级为「SQLite FTS5 全文 + 轻量向量 + 个人专有词表」混合检索**（借鉴 `MaxKB` `pg_vector.py` + `Termbase`）
+   - 坚持轻量离线 SQLite（零 PostgreSQL/Redis 部署负担），补齐专有词表（朋友名、课程名、项目代号不被切碎）与混合重排召回，同步推进星图聚焦模式与力导向聚团。
+7. **Live 实时全双工音视频流 + 后台任务委派（`delegate`）**（借鉴 `freefall` `live/agent.py` & `live/resolve.py`）
+   - 为下一代 `Lumo One`（reSpeaker 双麦硬件 AEC）与 `Lumo Dock` 手机端预留：实时语音模型只负责自然听看聊与输出语义目标（`click @"发送按钮"`），本地 `Resolver` 先在 UIA 树里毫秒定位，复杂长程任务通过 `delegate` 丢给后台 Planner 异步执行。
+8. **离线可复现延迟基准测试（`BENCHMARKS`）**（借鉴 `freefall` `BENCHMARKS.md`）
+   - 建立本地自动化基准脚本，持续量化 `VAD收尾 -> ASR -> 首动作 -> 完成` 的 p50/p95 指标，用数据驱动每一次提速。
+

@@ -312,6 +312,7 @@ class LumoBackendService:
             on_log=self.log,
             on_event=self._on_ambient_event,
             is_away_fn=lambda: bool(self.disp.is_dimmed or self.disp.is_screen_off),
+            is_pc_busy_fn=lambda: bool(self.computer_ctrl.is_busy),
         )
         self.ambient.set_policy(
             enabled=bool(self.cfg.get("ambient_observe_enabled", False)),

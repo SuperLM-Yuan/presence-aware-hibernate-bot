@@ -663,14 +663,25 @@
     if (!ev.active) { closeModal("modal-vp"); return; }
     openModal("modal-vp");
     const col = ev.collected ?? 0;
-    const tgt = ev.target ?? 3;
+    const tgt = Math.max(1, ev.target ?? 3);
+    const titleEl = $("vp-modal-title");
+    if (titleEl) {
+      titleEl.textContent = tgt === 1 ? "追加主人声纹（再说 1 句）" : `主人声纹录入向导（共 ${tgt} 句）`;
+    }
     $("vp-ring-num").textContent = `${col} / ${tgt}`;
     $("vp-ring").classList.toggle("pulse", ev.stage === "recording" || ev.stage === "analyzing");
-    $("vp-prompt").textContent = ev.message || (ev.stage === "done" ? "主人声纹录入完成！" : `请对着机器人说出第 ${Math.min(col + 1, tgt)} 句话…`);
-    const steps = $("vp-steps").querySelectorAll(".vp-step");
-    steps.forEach((s, idx) => {
-      s.className = "vp-step" + (idx < col ? " done" : (idx === col ? " active" : ""));
-    });
+    $("vp-prompt").textContent = ev.message || (
+      ev.stage === "done"
+        ? "主人声纹录入完成！"
+        : (tgt === 1 ? "请对着机器人自然说出 1 句话，录完后会自动追加保存…" : `请对着机器人说出第 ${Math.min(col + 1, tgt)} 句话…`)
+    );
+    const stepsWrap = $("vp-steps");
+    if (stepsWrap) {
+      stepsWrap.innerHTML = Array.from({ length: tgt }, (_, idx) => {
+        const cls = "vp-step" + (idx < col ? " done" : (idx === col ? " active" : ""));
+        return (idx > 0 ? '<div class="vp-line"></div>' : "") + `<div class="${cls}">${idx + 1}</div>`;
+      }).join("");
+    }
     if (ev.stage === "done") {
       showToast("声纹录入完成", "Lumo 现在已经记住主人的声音啦！");
       setTimeout(() => { closeModal("modal-vp"); refreshState(); }, 1300);

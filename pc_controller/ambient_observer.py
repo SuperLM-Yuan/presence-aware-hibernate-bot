@@ -316,6 +316,7 @@ class AmbientScreenObserver:
         on_log: Optional[Callable[[str], None]] = None,
         on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         is_away_fn: Optional[Callable[[], bool]] = None,
+        is_pc_busy_fn: Optional[Callable[[], bool]] = None,
     ):
         self.screen_guard = screen_guard
         self.memory_store = memory_store
@@ -323,6 +324,7 @@ class AmbientScreenObserver:
         self.log = on_log or (lambda _m: None)
         self.on_event = on_event or (lambda _e, _d: None)
         self.is_away_fn = is_away_fn or (lambda: False)
+        self.is_pc_busy_fn = is_pc_busy_fn or (lambda: False)
 
         self._lock = threading.RLock()
         self._running = False
@@ -612,6 +614,9 @@ class AmbientScreenObserver:
                     if p not in AMBIENT_SELF_SKIP_PROCS and fg.allowed:
                         self._last_focus_win = fg
                 if self.enabled:
+                    # 控电脑 Agent 正在操作屏幕（打字/点按钮/切窗）时自动静默让路，避免抢带宽与重复烧 API！
+                    if self.is_pc_busy_fn():
+                        continue
                     self._tick_once(fg)
             except Exception as e:
                 self.log(f"[环境读屏] 后台轮询异常: {e}")

@@ -293,6 +293,17 @@ class NaturalAttentionEngine:
                     f"非主人/背景视频人声静默忽略 (声纹:{vp.score:.2f} < {vp.threshold:.2f}, 注视:{g.best_look}%)"
                 )
 
+        # 4.5 眼神×声纹双因子防大声视频误触发：
+        # 单麦在旁边大声放同性别视频时，视频主播声纹可能偶发蹭到 0.50~0.61，但此时注视度为 0%！
+        # 因此非唤醒、非追问且完全未看机器人(<30%)时，自动把声纹门槛收紧 +0.14，杜绝视频声乱插嘴！
+        if vp.enrolled and g.valid and g.best_look < 30 and not in_followup_bonus:
+            no_gaze_thr = min(0.75, max(0.62, float(vp.threshold) + 0.14))
+            if vp.score < no_gaze_thr:
+                return AttentionDecision(
+                    "IGNORE", "", 0.10,
+                    f"未看机器人(注视 {g.best_look}%)且声纹未达盲听高门槛 ({vp.score:.2f} < {no_gaze_thr:.2f})，疑似视频/背景人声，静默忽略"
+                )
+
         if len(norm) <= 2 and norm in SHORT_FILLERS and g.best_look < 60:
             return AttentionDecision(
                 "IGNORE", "", 0.08,
