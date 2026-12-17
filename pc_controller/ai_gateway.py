@@ -582,6 +582,9 @@ class AiVoiceGateway:
         self.computer_ctrl = None
         self.ambient_observer = None
         self.on_memory_changed = lambda: None
+        self._bg_pc_lock = threading.Lock()
+        self._bg_pc_thread: Optional[threading.Thread] = None
+        self._bg_pc_running: bool = False
 
     def attach_v2_brain(self, memory_store=None, screen_guard=None, computer_ctrl=None, on_memory_changed=None, ambient_observer=None):
         self.memory_store = memory_store
@@ -591,6 +594,9 @@ class AiVoiceGateway:
             self.ambient_observer = ambient_observer
         if self.computer_ctrl is not None:
             def _keepalive_board():
+                # 后台异步控电脑期间不抢占前台聊天/倾听状态灯；仅同步阻塞执行时保活 THINKING
+                if self._bg_pc_running:
+                    return
                 with self._conns_lock:
                     conns = list(self._conns.values())
                 for c in conns:
@@ -618,6 +624,7 @@ class AiVoiceGateway:
         context_note: str = "",
         icon: str = "✨",
         open_followup_sec: float = 30.0,
+        target_ip: str = "",
     ):
         """主动隐私轻声提示（环境读屏发现新日程 / 回座简报等）：
         - 不加“时间到啦”前缀，只说出保护隐私的温和引子；
@@ -638,7 +645,7 @@ class AiVoiceGateway:
             self._recent_proactive_ts = now
 
         cfg = self.get_cfg()
-        c = self._get_conn("")
+        c = self._get_conn(target_ip or "")
         if c and c.connected:
             self._enqueue_tts(c.ip, spoken, cfg, post_state=AI_ST_IDLE)
             if open_followup_sec > 0:
@@ -646,6 +653,103 @@ class AiVoiceGateway:
                 self._followup_until[c.ip] = now + float(open_followup_sec)
         else:
             self.log(f"[主动提示] 机器人暂未同网在线，已在电脑端提示：{spoken}")
+
+    @staticmethod
+    def _is_verbal_stop_command(text: str) -> bool:
+        """判断用户是否在口头叫停正在后台执行的控电脑任务（短句精确匹配，不误伤普通长对话）。"""
+        raw = (text or "").strip()
+        if not raw or len(raw) > 16:
+            return False
+        clean = re.sub(r"[\s，,。！!？?、~…呀啊啦了呢吧哦嗯哈]+", "", raw)
+        if not clean or len(clean) > 12:
+            return False
+        exact_stops = {
+            "停", "停下", "停止", "停一下", "先停", "先停下", "暂停",
+            "别写", "别打", "别弄", "别动", "别操作", "不用写", "不写",
+            "取消", "取消任务", "取消操作", "停止任务", "停止操作",
+        }
+        if clean in exact_stops:
+            return True
+        sub_stops = (
+            "停下", "停一下", "停止操作", "停止任务", "别写", "别打",
+            "别弄", "别动", "别操作", "不用写", "取消操作", "取消任务", "快停",
+        )
+        return any(k in clean for k in sub_stops)
+
+    def _is_pc_task_running(self) -> bool:
+        return bool(self._bg_pc_running or (self.computer_ctrl is not None and self.computer_ctrl.is_busy))
+
+    def _launch_bg_computer_task(
+        self,
+        cmd_text: str,
+        target_ip: str,
+        target_name: str,
+        speak: bool,
+        cfg: dict,
+        force_agent: bool = False,
+    ):
+        """将耗时控电脑任务委派至独立后台线程执行，立即释放前台语音对话通道。
+        返回 (started: bool, ack_reply: str)
+        """
+        if self.computer_ctrl is None:
+            return False, "控电脑模块未就绪"
+        with self._bg_pc_lock:
+            if self._bg_pc_running or self.computer_ctrl.is_busy:
+                live = self.computer_ctrl.get_live_task_summary()
+                return False, f"我还在后台忙着呢，{live}要我先停下来吗？"
+            self._bg_pc_running = True
+
+        is_info_ask = any(k in (cmd_text or "") for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
+        ack_msg = "好嘞，我这就帮你看！" if is_info_ask else "好嘞，开始帮你弄啦，过程中你可以随时找我聊天！"
+        prefix = f"[{target_name}] " if (target_name and len(self._conns) > 1) else ""
+
+        def _bg_runner():
+            res = None
+            try:
+                self.log(f"[Lumo大脑]{prefix}[后台任务启动] {cmd_text}")
+                res = self.computer_ctrl.handle_natural_instruction(cmd_text, force_agent=force_agent)
+            except Exception as _e:
+                self.log(f"[Lumo大脑]{prefix}[后台任务异常] {_e}")
+                res = None
+            finally:
+                with self._bg_pc_lock:
+                    self._bg_pc_running = False
+
+            if res is None:
+                return
+            ok_pc = bool(res.ok)
+            msg = (res.message or "").strip() or ("任务完成啦！" if ok_pc else "刚刚没能完成这个操作")
+            self.log(f"[Lumo大脑]{prefix}[后台任务完成](ok={ok_pc}): {msg}")
+            if res.denied and res.track == "口头急停":
+                self.on_chat("sys", f"🛑 {prefix}{msg}")
+                return
+
+            if ok_pc:
+                if is_info_ask:
+                    spoken = msg
+                elif len(msg) <= 46:
+                    spoken = msg
+                else:
+                    spoken = msg[:68] + "…"
+            else:
+                spoken = msg[:85] + ("…" if len(msg) > 85 else "")
+
+            icon = "✅" if ok_pc else "⚠️"
+            if speak:
+                self.speak_proactive(
+                    spoken,
+                    context_note=f"刚完成的后台电脑任务「{cmd_text[:50]}」结果：{msg}",
+                    icon=icon,
+                    open_followup_sec=22.0,
+                    target_ip=target_ip,
+                )
+            else:
+                self.on_chat("ai", f"{icon} {prefix}{msg}")
+
+        th = threading.Thread(target=_bg_runner, daemon=True, name="Lumo-BgPC")
+        self._bg_pc_thread = th
+        th.start()
+        return True, ack_msg
 
     def update_gaze_from_heartbeat(self, ip: str, look_now: int, look_peak: int, face_cnt: int, face_area: int):
         self.attention.update_heartbeat_gaze(ip, look_now, look_peak, face_cnt, face_area)
@@ -1943,6 +2047,19 @@ class AiVoiceGateway:
                     att_payload["reason"] = dec.reason
                     self.on_attention(att_payload)
 
+                    # 后台控电脑运行中，哪怕用户正盯着电脑屏幕没看机器人(注视=0%)，口头喊“停下/别写了”也必须毫秒级立刻急停！
+                    if self._is_pc_task_running() and self._is_verbal_stop_command(text):
+                        self.computer_ctrl.request_stop("用户口头叫停")
+                        prefix = f"[{name}] " if (name and len(self._conns) > 1) else ""
+                        self.log(f"[Lumo大脑]{prefix}[口头急停] 听到「{text}」，已立即停止后台控电脑任务")
+                        self.on_chat("user", f"{prefix}{text}")
+                        stop_reply = "好嘞，已经帮你停下来啦！"
+                        self.on_chat("ai", f"{prefix}{stop_reply}")
+                        self._enqueue_tts(ip, stop_reply, cfg, post_state=AI_ST_IDLE)
+                        self.attention.mark_replied(ip)
+                        self._followup_until[ip] = time.time() + 18.0
+                        continue
+
                     if dec.action == "IGNORE":
                         self.log(f"[自然感知][{name}] 静默忽略: {dec.reason}")
                         continue
@@ -1960,9 +2077,15 @@ class AiVoiceGateway:
                         self.attention.mark_replied(ip)
                         continue
                     if dec.action == "JUDGE_AND_REPLY":
-                        # 极速直通：若主人正在看机器人（注视>=45%）且命中了控电脑快轨或明确控电脑意图，
+                        # 极速直通：若主人正在看机器人（注视>=45%）且命中了控电脑快轨或明确控电脑意图（且当前无后台任务占线），
                         # 直接跳过 3~4 秒云端语境裁判，避免“裁判一次 + Agent规划一次”双重云端延迟！
-                        if self.computer_ctrl is not None and self.computer_ctrl.enabled and g_eff.valid and g_eff.best_look >= 45:
+                        if (
+                            self.computer_ctrl is not None
+                            and self.computer_ctrl.enabled
+                            and not self._is_pc_task_running()
+                            and g_eff.valid
+                            and g_eff.best_look >= 45
+                        ):
                             try:
                                 from computer_use import parse_multi_computer_commands, looks_like_computer_intent
                                 _f_steps, _f_all = parse_multi_computer_commands(text)
@@ -1979,6 +2102,14 @@ class AiVoiceGateway:
                         self.log(f"[自然感知][{name}] {dec.reason}")
                         t_llm = time.time()
                         judge_sys = dec.prompt_context + ("\n\n" + multi_hint if multi_hint else "")
+                        if self._is_pc_task_running() and self.computer_ctrl is not None:
+                            _live_sum = self.computer_ctrl.get_live_task_summary()
+                            if _live_sum:
+                                judge_sys += (
+                                    f"\n\n【当前后台实时电脑任务】{_live_sum}\n"
+                                    "重要：你正在后台帮主人干活；若主人随口问“写完啦？/好了没？/写到哪了？/在干嘛？”，"
+                                    "大概率是在问你，请判 REPLY 并直接结合上述实时进度自然口语回复！"
+                                )
                         raw_out = self._call_llm(
                             text, b"", cfg,
                             extra_system=judge_sys,
@@ -2006,17 +2137,20 @@ class AiVoiceGateway:
                             continue
 
                         # verdict == "REPLY"
-                        handled_v2, ok_v2, reply_v2, screen_sys_v2, _ = self._try_handle_v2_brain_skill(text, cfg)
+                        handled_v2, ok_v2, reply_v2, screen_sys_v2, _ = self._try_handle_v2_brain_skill(
+                            text, cfg, target_ip=ip, target_name=name, speak=True
+                        )
                         if handled_v2:
                             prefix = f"[{name}] " if (name and len(self._conns) > 1) else ""
                             self.log(f"[Lumo大脑]{prefix}自然感知直接执行(ok={ok_v2}): {reply_v2}")
                             self.on_chat("user", f"{prefix}{text}")
                             self.on_chat("ai", f"{prefix}{reply_v2}")
-                            # 纯动作执行成功简报 0.0s“好啦！”；若用户是在问信息（告诉我/有什么/哪些/总结）或设提醒/记记忆，必须完整读出答案！
+                            # 纯动作执行成功简报 0.0s“好啦！”；若为异步启动/口头停下/信息问答/提醒记忆，则完整读出自然口语！
                             _info_ask = any(k in text for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
+                            _keep_full = any(k in reply_v2 for k in ("提醒", "记忆", "开始帮你", "帮你看", "停下来", "后台"))
                             spoken_v2 = (
                                 "好啦！"
-                                if (ok_v2 and not _info_ask and len(reply_v2) > 8 and "提醒" not in reply_v2 and "记忆" not in reply_v2)
+                                if (ok_v2 and not _info_ask and not _keep_full and len(reply_v2) > 8)
                                 else (reply_v2[:95] + "…" if (not ok_v2 and len(reply_v2) > 95) else reply_v2)
                             )
                             self._enqueue_tts(ip, spoken_v2, cfg, post_state=AI_ST_IDLE)
@@ -2088,7 +2222,7 @@ class AiVoiceGateway:
                 self._busy = False
         threading.Thread(target=_run, daemon=True).start()
 
-    def _try_handle_v2_brain_skill(self, query: str, cfg: dict):
+    def _try_handle_v2_brain_skill(self, query: str, cfg: dict, target_ip: str = "", target_name: str = "", speak: bool = True):
         """尝试由 v2.0 公共大脑直接处理：定时提醒 / 记忆沉淀 / 白名单授权读屏 / 双轨控电脑。
 
         返回 (handled: bool, ok: bool, direct_reply: str, extra_sys: str, extra_jpg: bytes)
@@ -2118,12 +2252,23 @@ class AiVoiceGateway:
             except Exception as e:
                 self.log(f"[记忆星图] 意图处理异常: {e}")
 
-        # 2) UIA / 视觉闭环 ReAct 双轨控电脑
+        # 2) UIA / 视觉闭环 ReAct 双轨控电脑（短令快轨同步秒完，长程任务后台异步委派 + 口头急停 + 前台随时聊）
         if self.computer_ctrl is not None and self.computer_ctrl.enabled:
             try:
-                res = self.computer_ctrl.handle_natural_instruction(query)
-                if res is not None:
-                    return True, bool(res.ok), res.message, "", b""
+                if self._is_pc_task_running():
+                    if self._is_verbal_stop_command(query):
+                        self.computer_ctrl.request_stop("用户口头叫停")
+                        return True, True, "好嘞，已经帮你停下来啦！", "", b""
+                    # 后台正在执行控电脑任务：不阻塞、不抢占，直接放行给前台主聊天大脑陪聊/汇报实时进度！
+                elif self.computer_ctrl.should_delegate_async(query, force_agent=False):
+                    started, ack_msg = self._launch_bg_computer_task(
+                        query, target_ip, target_name, speak, cfg, force_agent=False
+                    )
+                    return True, started, ack_msg, "", b""
+                else:
+                    res = self.computer_ctrl.handle_natural_instruction(query)
+                    if res is not None:
+                        return True, bool(res.ok), res.message, "", b""
             except Exception as e:
                 self.log(f"[控电脑] 执行异常: {e}")
 
@@ -2179,16 +2324,19 @@ class AiVoiceGateway:
         self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_THINKING]))
 
         # v2.0 公共大脑技能优先路由（设提醒 / 记入星图 / 控电脑 / 授权读屏）
-        handled, ok_v2, direct_reply, screen_sys, screen_jpg = self._try_handle_v2_brain_skill(query, cfg)
+        handled, ok_v2, direct_reply, screen_sys, screen_jpg = self._try_handle_v2_brain_skill(
+            query, cfg, target_ip=ip, target_name=name, speak=speak
+        )
         if handled:
             self.on_chat("user", f"{prefix}{query}")
             self.log(f"[Lumo大脑]{prefix}直接执行(ok={ok_v2}): {direct_reply}")
             self.on_chat("ai", f"{prefix}{direct_reply}")
-            # 纯动作执行成功简报 0.0s“好啦！”；若用户是在问信息（告诉我/有什么/哪些/总结）或设提醒/记记忆，必须完整读出答案！
+            # 纯动作执行成功简报 0.0s“好啦！”；异步启动/口头停下/信息问答/提醒记忆则完整播报自然口语！
             _info_ask = any(k in query for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
+            _keep_full = any(k in direct_reply for k in ("提醒", "记忆", "开始帮你", "帮你看", "停下来", "后台"))
             spoken_reply = (
                 "好啦！"
-                if (ok_v2 and not _info_ask and len(direct_reply) > 8 and "提醒" not in direct_reply and "记忆" not in direct_reply)
+                if (ok_v2 and not _info_ask and not _keep_full and len(direct_reply) > 8)
                 else (direct_reply[:95] + "…" if (not ok_v2 and len(direct_reply) > 95) else direct_reply)
             )
             if speak and c and c.connected:
@@ -2216,16 +2364,26 @@ class AiVoiceGateway:
 
         pc_tool_sys = ""
         if self.computer_ctrl is not None and self.computer_ctrl.enabled:
-            _fg_now = self.screen_guard.get_foreground_window() if self.screen_guard is not None else None
-            _fg_desc = f"「{_fg_now.title[:30]}」({_fg_now.process_name})" if _fg_now else "未知窗口"
-            pc_tool_sys = (
-                f"【已开启控电脑能力】你当前拥有实时操控用户 Windows 电脑的完整权限（前台窗口：{_fg_desc}）。\n"
-                "- 若用户只是正常聊天、吐槽、感叹、开玩笑或提问（如“好你嘛/又好了/算了/哈哈”），必须直接用自然口语回复，严禁输出 [[PC_ACT: ...]]！\n"
-                "- 若用户在指挥你操作电脑（点页面按钮/弹窗如不保存/取消/确定、开关软件、登录、输入文本、切窗口等，"
-                "无论多口语、是否在纠错、或包含语音同音错字如“晚间=软件/卧的=Word/打个=打开”），"
-                "严禁说你不能操作电脑或让用户去开开关！请只输出唯一一行指令（不要加多余解释）：\n"
-                "[[PC_ACT: <整理清晰后的中文电脑操作指令>]]"
-            )
+            if self._is_pc_task_running():
+                _live_sum = self.computer_ctrl.get_live_task_summary()
+                pc_tool_sys = (
+                    f"【当前后台实时电脑任务】{_live_sum}\n"
+                    "你当前正在后台异步帮主人操控电脑，同时前台完全可以实时自然陪聊！\n"
+                    "- 如果主人问进展（如“写完啦？/好了没？/写到哪了？/在干嘛？”），请直接根据上面的实时进度用自然活泼的口语如实汇报；\n"
+                    "- 如果主人想聊别的，就正常自然聊天，不要敷衍；\n"
+                    "- 当前后台任务结束前，严禁输出 [[PC_ACT: ...]]。"
+                )
+            else:
+                _fg_now = self.screen_guard.get_foreground_window() if self.screen_guard is not None else None
+                _fg_desc = f"「{_fg_now.title[:30]}」({_fg_now.process_name})" if _fg_now else "未知窗口"
+                pc_tool_sys = (
+                    f"【已开启控电脑能力】你当前拥有实时操控用户 Windows 电脑的完整权限（前台窗口：{_fg_desc}）。\n"
+                    "- 若用户只是正常聊天、吐槽、感叹、开玩笑或提问（如“好你嘛/又好了/算了/哈哈”），必须直接用自然口语回复，严禁输出 [[PC_ACT: ...]]！\n"
+                    "- 若用户在指挥你操作电脑（点页面按钮/弹窗如不保存/取消/确定、开关软件、登录、输入文本、切窗口等，"
+                    "无论多口语、是否在纠错、或包含语音同音错字如“晚间=软件/卧的=Word/打个=打开”），"
+                    "严禁说你不能操作电脑或让用户去开开关！请只输出唯一一行指令（不要加多余解释）：\n"
+                    "[[PC_ACT: <整理清晰后的中文电脑操作指令>]]"
+                )
         combined_sys = "\n\n".join(x for x in (screen_sys, pc_tool_sys, extra_hint) if x)
         t0 = time.time()
         reply = self._call_llm(query, jpg_bytes, cfg, extra_system=combined_sys)
@@ -2242,6 +2400,15 @@ class AiVoiceGateway:
         if m_pc_act:
             pc_cmd = m_pc_act.group(1).strip().splitlines()[0].strip()
             self.log(f"[Lumo大脑]{prefix}({dt:.1f}s) 主模型语义转派控电脑 -> {pc_cmd}")
+            if self.computer_ctrl.should_delegate_async(pc_cmd, force_agent=True):
+                _started, ack_pc = self._launch_bg_computer_task(pc_cmd, ip, name, speak, cfg, force_agent=True)
+                self.on_chat("ai", f"{prefix}{ack_pc}")
+                if speak and c and c.connected:
+                    self._enqueue_tts(ip, ack_pc, cfg, post_state=AI_ST_IDLE)
+                else:
+                    self._send_packet_to(ip, PKT_AI_STATE, bytes([AI_ST_IDLE]))
+                self._followup_until[ip] = time.time() + 18.0
+                return
             res_pc = None
             try:
                 res_pc = self.computer_ctrl.handle_natural_instruction(pc_cmd, force_agent=True)

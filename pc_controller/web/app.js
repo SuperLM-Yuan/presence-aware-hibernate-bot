@@ -87,6 +87,7 @@
       $("cam-fps-pill").textContent = "IDLE · 0 FPS";
       apiPost("/api/camera/stream", { enabled: false }).catch(() => {});
     }
+    if (tab === "voice" && !S.aiModelFetchSig) fetchAiModels(false);
     if (tab === "memory") loadMemory();
     if (tab === "pc") { loadWindows(); probeGpu(); }
   }
@@ -230,14 +231,155 @@
     $("in-wake-words").value = cfg.wake_words || "";
   }
 
+  function setAiModelsList(models, source = "preset") {
+    const uniq = [];
+    const seen = new Set();
+    (models || []).forEach((m) => {
+      const s = String(m || "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        uniq.push(s);
+      }
+    });
+    S.aiModels = uniq;
+    const pill = $("ai-model-cnt");
+    if (pill) {
+      if (uniq.length) {
+        pill.textContent = source === "remote" ? `已拉取 ${uniq.length}` : `${uniq.length} 个预设`;
+        pill.classList.add("show");
+      } else {
+        pill.classList.remove("show");
+      }
+    }
+  }
+
+  function renderModelDropMenu(filterText = "") {
+    const menu = $("ai-model-menu");
+    if (!menu) return;
+    const cur = ($("in-ai-model").value || "").trim();
+    const q = (filterText || "").trim().toLowerCase();
+    const all = S.aiModels || [];
+    const list = q ? all.filter((m) => m.toLowerCase().includes(q)) : all;
+    if (!list.length) {
+      menu.innerHTML = `<div class="model-drop-empty">${q ? "无匹配模型，可直接回车使用自定义名称" : "暂无可选模型，填完 Key 后点击「拉取模型」"}</div>`;
+      return;
+    }
+    menu.innerHTML = list.slice(0, 120).map((m) => `
+      <button type="button" class="model-drop-item ${m === cur ? "active" : ""}" data-model="${esc(m)}">
+        <span>${esc(m)}</span>
+        ${m === cur ? "<span>✓</span>" : ""}
+      </button>`).join("");
+    menu.querySelectorAll(".model-drop-item").forEach((btn) => {
+      btn.onmousedown = (e) => {
+        e.preventDefault();
+        $("in-ai-model").value = btn.dataset.model || "";
+        closeModelDropMenu();
+      };
+    });
+  }
+
+  function openModelDropMenu(filterText = "") {
+    const menu = $("ai-model-menu");
+    if (!menu) return;
+    renderModelDropMenu(filterText);
+    menu.classList.add("open");
+  }
+
+  function closeModelDropMenu() {
+    const menu = $("ai-model-menu");
+    if (menu) menu.classList.remove("open");
+  }
+
+  function setAiProbeMsg(text, kind = "") {
+    const el = $("ai-probe-msg");
+    if (!el) return;
+    el.textContent = text;
+    el.title = text;
+    el.className = "ai-probe-msg" + (kind ? ` ${kind}` : "");
+  }
+
+  async function fetchAiModels(force = false) {
+    const preset = $("sel-ai-preset").value;
+    const base_url = $("in-adv-ai-url").value.trim();
+    const api_key = $("in-ai-key").value.trim();
+    const isLocal = /127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(base_url) || /ollama/i.test(preset);
+    if (!api_key && !isLocal) {
+      if (force) setAiProbeMsg("请先填写 API Key 再拉取模型", "err");
+      return;
+    }
+    const sig = `${preset}||${base_url}||${api_key}`;
+    if (!force && sig === S.aiModelFetchSig) return;
+    if (S.aiModelFetching) return;
+    S.aiModelFetching = true;
+    const btn = $("btn-fetch-models");
+    if (btn) { btn.disabled = true; btn.textContent = "拉取中…"; }
+    setAiProbeMsg("正在自动拉取可用模型列表…", "busy");
+    try {
+      const r = await apiPost("/api/ai/models", { preset, base_url, api_key });
+      if (r.ok && Array.isArray(r.models) && r.models.length) {
+        S.aiModelFetchSig = sig;
+        setAiModelsList(r.models, "remote");
+        if (!$("in-ai-model").value.trim()) $("in-ai-model").value = r.models[0];
+        const msg = `✓ 已拉取 ${r.models.length} 个可用模型 (${r.latency_ms ?? 0}ms)`;
+        setAiProbeMsg(msg, "ok");
+        if (force) {
+          openModelDropMenu("");
+          showToast("模型列表已更新", `成功拉取 ${r.models.length} 个模型，点击下拉箭头即可选择`);
+        }
+      } else {
+        if (Array.isArray(r.models) && r.models.length) setAiModelsList(r.models, "preset");
+        const err = r.error || "该服务商暂不支持自动拉取模型列表";
+        setAiProbeMsg(`⚠ ${err}`, "err");
+        if (force) showToast("拉取模型提示", err);
+      }
+    } catch (e) {
+      setAiProbeMsg("⚠ 拉取模型请求异常", "err");
+    } finally {
+      S.aiModelFetching = false;
+      if (btn) { btn.disabled = false; btn.textContent = "拉取模型"; }
+    }
+  }
+
+  async function testAiConnection() {
+    const preset = $("sel-ai-preset").value;
+    const base_url = $("in-adv-ai-url").value.trim();
+    const api_key = $("in-ai-key").value.trim();
+    const model = $("in-ai-model").value.trim();
+    const btn = $("btn-test-ai");
+    if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
+    setAiProbeMsg(`正在测试 ${model || preset} 连接…`, "busy");
+    try {
+      const r = await apiPost("/api/ai/test_conn", { preset, base_url, api_key, model });
+      if (r.ok) {
+        const msg = `✅ ${r.message || `连接成功 (${r.latency_ms}ms)`}`;
+        setAiProbeMsg(msg, "ok");
+        showToast("大模型连接成功", msg);
+      } else {
+        const err = r.error || "连接失败";
+        setAiProbeMsg(`❌ ${err}`, "err");
+        showToast("大模型连接失败", err);
+      }
+    } catch (e) {
+      setAiProbeMsg("❌ 测试连接请求异常", "err");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "测试连接"; }
+    }
+  }
+
   function syncAiPresetModels(presetName, updateFields = true) {
     const p = (S.meta?.ai_presets || []).find((x) => x.name === presetName);
-    $("dl-ai-models").innerHTML = (p?.models || []).map((m) => `<option value="${esc(m)}"></option>`).join("");
+    setAiModelsList(p?.models || [], "preset");
     if (updateFields && p) {
+      S.aiModelFetchSig = "";
       if (p.url) $("in-adv-ai-url").value = p.url;
       if (p.models?.length) $("in-ai-model").value = p.models[0];
       const savedKeys = S.state?.cfg?.ai_provider_keys || {};
-      if (savedKeys[presetName]) $("in-ai-key").value = savedKeys[presetName];
+      $("in-ai-key").value = savedKeys[presetName] || "";
+      if ($("in-ai-key").value.trim().length >= 8 || /ollama/i.test(presetName)) {
+        fetchAiModels(false);
+      } else {
+        setAiProbeMsg("填完 Key 后自动拉取模型列表");
+      }
     }
   }
 
@@ -881,6 +1023,39 @@
     $("btn-vp-cancel").onclick = $("btn-vp-close").onclick = () => apiPost("/api/vp/cancel");
 
     $("sel-ai-preset").onchange = () => syncAiPresetModels($("sel-ai-preset").value, true);
+
+    // 模型下拉选择器：点击箭头始终展开全部模型（不会被当前值过滤成只剩 1 项），打字时实时筛选
+    $("btn-ai-model-drop").onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const menu = $("ai-model-menu");
+      if (menu.classList.contains("open")) closeModelDropMenu();
+      else openModelDropMenu("");
+    };
+    $("in-ai-model").onfocus = () => openModelDropMenu("");
+    $("in-ai-model").oninput = () => openModelDropMenu($("in-ai-model").value);
+    $("in-ai-model").onkeydown = (e) => { if (e.key === "Escape" || e.key === "Enter") closeModelDropMenu(); };
+    document.addEventListener("click", (e) => {
+      const combo = $("ai-model-combo");
+      if (combo && !combo.contains(e.target)) closeModelDropMenu();
+    });
+
+    // 填完 / 粘贴 API Key 后自动防抖拉取模型列表 + 手动拉取 & 测试连接按钮
+    let _keyFetchTimer = null;
+    const scheduleAutoFetchModels = (delayMs = 750) => {
+      clearTimeout(_keyFetchTimer);
+      const val = $("in-ai-key").value.trim();
+      if (val.length < 8) return;
+      _keyFetchTimer = setTimeout(() => fetchAiModels(false), delayMs);
+    };
+    $("in-ai-key").addEventListener("input", () => scheduleAutoFetchModels(750));
+    $("in-ai-key").addEventListener("paste", () => scheduleAutoFetchModels(220));
+    $("in-ai-key").addEventListener("blur", () => {
+      clearTimeout(_keyFetchTimer);
+      if ($("in-ai-key").value.trim().length >= 8) fetchAiModels(false);
+    });
+    $("btn-fetch-models").onclick = () => fetchAiModels(true);
+    $("btn-test-ai").onclick = () => testAiConnection();
     $("sel-tts-provider").onchange = () => {
       const pid = $("sel-tts-provider").value;
       syncTtsVoices(pid);

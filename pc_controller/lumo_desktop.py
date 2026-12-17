@@ -209,6 +209,19 @@ def make_handler(svc: LumoBackendService, win_holder: dict):
                 return self._send_json({"ok": True})
             if path == "/api/ai/test_tts":
                 return self._send_json(svc.test_tts())
+            if path == "/api/ai/models":
+                return self._send_json(svc.fetch_ai_models(
+                    preset=str(body.get("preset") or ""),
+                    base_url=str(body.get("base_url") or ""),
+                    api_key=str(body.get("api_key") or ""),
+                ))
+            if path == "/api/ai/test_conn":
+                return self._send_json(svc.test_ai_connection(
+                    preset=str(body.get("preset") or ""),
+                    base_url=str(body.get("base_url") or ""),
+                    api_key=str(body.get("api_key") or ""),
+                    model=str(body.get("model") or ""),
+                ))
             if path == "/api/ai/snapshot":
                 return self._send_json(svc.trigger_snapshot())
             if path == "/api/ai/ask":

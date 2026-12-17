@@ -1180,6 +1180,192 @@ class LumoBackendService:
         self.ai.test_tts_async("你好呀，我是你的桌面伙伴咯莫，声音听起来还自然吗？")
         return {"ok": True}
 
+    def _resolve_ai_endpoint(
+        self,
+        preset: str = "",
+        base_url: str = "",
+        api_key: str = "",
+        model: str = "",
+    ) -> Tuple[str, str, str, List[str]]:
+        """解析前端当前未保存的 服务商 / URL / Key / Model 与预设兜底模型列表。"""
+        cfg = self._snapshot_cfg()
+        p_name = (preset or cfg.get("ai_preset") or "").strip()
+        p_item = AI_PRESETS.get(p_name)
+        preset_url = ""
+        preset_models: List[str] = []
+        if isinstance(p_item, dict):
+            preset_url = str(p_item.get("base_url") or p_item.get("url") or "").strip()
+            preset_models = list(p_item.get("models") or [])
+            def_m = str(p_item.get("model") or "").strip()
+            if def_m and def_m not in preset_models:
+                preset_models.insert(0, def_m)
+        elif isinstance(p_item, (tuple, list)) and len(p_item) >= 2:
+            preset_url = str(p_item[0]).strip()
+            preset_models = list(p_item[1]) if isinstance(p_item[1], (list, tuple)) else [str(p_item[1])]
+
+        url = (base_url or preset_url or cfg.get("ai_base_url") or "").strip().rstrip("/")
+        saved_keys = cfg.get("ai_provider_keys") or {}
+        key = (api_key or saved_keys.get(p_name) or cfg.get("ai_api_key") or "").strip()
+        mdl = (model or cfg.get("ai_model") or (preset_models[0] if preset_models else "")).strip()
+        return url, key, mdl, preset_models
+
+    def fetch_ai_models(self, preset: str = "", base_url: str = "", api_key: str = "") -> Dict[str, Any]:
+        """根据当前服务商 Base URL 与 API Key 自动拉取远端可用模型列表（OpenAI /v1/models 兼容 + Ollama 兼容）。"""
+        import requests
+
+        url, key, _mdl, preset_models = self._resolve_ai_endpoint(preset=preset, base_url=base_url, api_key=api_key)
+        if not url:
+            return {"ok": False, "error": "请先选择大模型服务商或在高级设置填写接口 URL", "models": preset_models}
+        is_local = any(h in url.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+        if not key and not is_local:
+            return {"ok": False, "error": "请先填写 API Key", "models": preset_models}
+
+        headers = {"Accept": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+        t0 = time.perf_counter()
+        models_url = f"{url}/models"
+        try:
+            resp = requests.get(models_url, headers=headers, timeout=10)
+            ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 401 or resp.status_code == 403:
+                return {"ok": False, "error": f"API Key 无效或无权限 (HTTP {resp.status_code})", "models": preset_models, "latency_ms": ms}
+            if resp.status_code != 200:
+                detail = (resp.text or "")[:120].replace("\n", " ").strip()
+                return {"ok": False, "error": f"拉取模型列表失败 (HTTP {resp.status_code}){': ' + detail if detail else ''}", "models": preset_models, "latency_ms": ms}
+
+            data = resp.json()
+            raw_ids: List[str] = []
+            if isinstance(data, dict):
+                items = data.get("data") or data.get("models") or []
+                for it in items:
+                    if isinstance(it, dict):
+                        mid = str(it.get("id") or it.get("name") or it.get("model") or "").strip()
+                    else:
+                        mid = str(it or "").strip()
+                    if mid:
+                        raw_ids.append(mid)
+            elif isinstance(data, list):
+                for it in data:
+                    mid = str(it.get("id") if isinstance(it, dict) else it).strip()
+                    if mid:
+                        raw_ids.append(mid)
+
+            # 去重并智能排序：预设推荐模型置顶，其后按视觉/对话常用模型优先 + 字母序
+            seen = set()
+            deduped: List[str] = []
+            for m in raw_ids:
+                if m not in seen:
+                    seen.add(m)
+                    deduped.append(m)
+
+            if not deduped:
+                return {"ok": False, "error": "接口返回了空的模型列表，保留默认预设模型", "models": preset_models, "latency_ms": ms}
+
+            preset_set = {m: idx for idx, m in enumerate(preset_models)}
+            priority_kws = ("vl", "vision", "flash", "plus", "max", "chat", "deepseek", "qwen", "glm-4", "gpt-4", "claude", "gemini")
+
+            def _sort_key(mid: str):
+                ml = mid.lower()
+                if mid in preset_set:
+                    return (0, preset_set[mid], ml)
+                is_embed_audio = any(k in ml for k in ("embed", "rerank", "tts", "whisper", "asr", "moderation", "dall-e", "wanx", "flux", "cogview"))
+                if is_embed_audio:
+                    return (3, 0, ml)
+                for pi, kw in enumerate(priority_kws):
+                    if kw in ml:
+                        return (1, pi, ml)
+                return (2, 0, ml)
+
+            deduped.sort(key=_sort_key)
+            self.log(f"[AI配置] 已从 {url} 拉取到 {len(deduped)} 个可用模型 ({ms}ms)")
+            return {
+                "ok": True,
+                "models": deduped,
+                "count": len(deduped),
+                "latency_ms": ms,
+                "source": "remote",
+            }
+        except requests.exceptions.Timeout:
+            return {"ok": False, "error": "拉取模型超时 (10s)，请检查网络或代理设置", "models": preset_models}
+        except Exception as e:
+            return {"ok": False, "error": f"无法连接接口：{type(e).__name__}", "models": preset_models}
+
+    def test_ai_connection(self, preset: str = "", base_url: str = "", api_key: str = "", model: str = "") -> Dict[str, Any]:
+        """发送轻量探针请求，实时测试当前服务的 Base URL + API Key + 模型是否真正可用并测量耗时。"""
+        import requests
+
+        url, key, mdl, _ = self._resolve_ai_endpoint(preset=preset, base_url=base_url, api_key=api_key, model=model)
+        if not url:
+            return {"ok": False, "error": "请先选择大模型服务商或在高级设置填写接口 URL"}
+        is_local = any(h in url.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+        if not key and not is_local:
+            return {"ok": False, "error": "请先填写 API Key"}
+        if not mdl:
+            return {"ok": False, "error": "请先选择或输入一个模型名称"}
+
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        body: Dict[str, Any] = {
+            "model": mdl,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        }
+        if "deepseek" in url.lower() or mdl.lower().startswith("deepseek"):
+            body["thinking"] = {"type": "disabled"}
+
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(f"{url}/chat/completions", headers=headers, json=body, timeout=15)
+            ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                reply_preview = ""
+                try:
+                    j = resp.json()
+                    msg_obj = ((j.get("choices") or [{}])[0].get("message") or {})
+                    reply_preview = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()[:32]
+                except Exception:
+                    pass
+                ok_msg = f"连接成功 · {ms}ms · {mdl}"
+                self.log(f"[AI配置] ✅ 连接测试通过: {ok_msg}" + (f" (回复: {reply_preview})" if reply_preview else ""))
+                return {
+                    "ok": True,
+                    "latency_ms": ms,
+                    "model": mdl,
+                    "reply_preview": reply_preview,
+                    "message": ok_msg,
+                }
+            err_body = ""
+            try:
+                ej = resp.json()
+                err_obj = ej.get("error") if isinstance(ej, dict) else None
+                if isinstance(err_obj, dict):
+                    err_body = str(err_obj.get("message") or err_obj.get("code") or "")[:100]
+                elif isinstance(err_obj, str):
+                    err_body = err_obj[:100]
+            except Exception:
+                err_body = (resp.text or "")[:100].replace("\n", " ").strip()
+
+            if resp.status_code in (401, 403):
+                err_msg = f"API Key 无效或无权限 (HTTP {resp.status_code})"
+            elif resp.status_code == 404:
+                err_msg = f"模型「{mdl}」或接口路径不存在 (HTTP 404)"
+            elif resp.status_code == 429:
+                err_msg = f"配额不足或请求受限 (HTTP 429)"
+            else:
+                err_msg = f"接口返回异常 HTTP {resp.status_code}"
+            if err_body:
+                err_msg = f"{err_msg}：{err_body}"
+            self.log(f"[AI配置] ❌ 连接测试失败 ({ms}ms): {err_msg}")
+            return {"ok": False, "latency_ms": ms, "error": err_msg}
+        except requests.exceptions.Timeout:
+            return {"ok": False, "error": "连接超时 (15s)，请检查网络、代理或接口地址"}
+        except Exception as e:
+            return {"ok": False, "error": f"连接失败：{type(e).__name__}"}
+
     def trigger_snapshot(self) -> Dict[str, Any]:
         def _bg():
             jpg = self.ai.request_hd_snapshot(timeout=8.0)
