@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
+from llm_thinking import apply_no_thinking
 
 from ai_gateway import AI_PRESETS
 from computer_use import _get_ocr_engine
@@ -1532,8 +1533,7 @@ class AmbientScreenObserver:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
-            payload["thinking"] = {"type": "disabled"}
+        apply_no_thinking(payload, base_url, model)
         try:
             url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
             resp = requests.post(url, headers=headers, json=payload, timeout=20)
@@ -1641,8 +1641,7 @@ class AmbientScreenObserver:
                 },
             ],
         }
-        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
-            payload["thinking"] = {"type": "disabled"}
+        apply_no_thinking(payload, base_url, model)
 
         try:
             url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"

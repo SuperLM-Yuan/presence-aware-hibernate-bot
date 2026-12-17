@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
+from llm_thinking import apply_no_thinking
 
 try:
     import psutil
@@ -2802,8 +2803,7 @@ class DualTrackComputerController:
                         "temperature": 0.0,
                         "stream": True,
                     }
-                    if "deepseek" in tgt_url.lower() or tgt_model.lower().startswith("deepseek"):
-                        body["thinking"] = {"type": "disabled"}
+                    apply_no_thinking(body, tgt_url, tgt_model)
 
                     max_attempts = 2 if tag_route == "云端" else 1
                     for att in range(1, max_attempts + 1):
@@ -3079,8 +3079,7 @@ class DualTrackComputerController:
             "max_tokens": 420,
             "temperature": 0.0,
         }
-        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
-            body["thinking"] = {"type": "disabled"}
+        apply_no_thinking(body, base_url, model)
         try:
             t0 = time.time()
             resp = requests.post(

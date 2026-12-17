@@ -346,6 +346,10 @@
                 <button type="button" class="btn btn-sm btn-accent" id="btn-test-ai" title="立即发送轻量探针测试当前 Key 与模型是否连通">测试连接</button>
                 <span class="ai-probe-msg" id="ai-probe-msg">填完 Key 后自动拉取模型列表</span>
               </div>
+              <label class="toggle-row" style="margin-top:10px" title="控电脑 / 读屏 / 聊天需要秒回：自动向 DeepSeek / 通义千问 qwen3 / 智谱 GLM / 豆包 Seed 注入「关闭深度思考」参数，首行响应可从 20~90 秒降到 2~3 秒；纯思考型模型（如 qwq）不受影响">
+                <span>关闭深度思考 (推荐，响应更快更省 Token)</span>
+                <input type="checkbox" class="switch" id="chk-ai-no-think" checked />
+              </label>
 
               <div class="hairline"></div>
 

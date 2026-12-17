@@ -10,6 +10,7 @@ WhitelistScreenGuard / DualTrackComputerController / DisplayController），
 from __future__ import annotations
 
 import base64
+from llm_thinking import apply_no_thinking, set_disable_thinking
 import ctypes
 import json
 import os
@@ -194,6 +195,7 @@ class LumoBackendService:
     def __init__(self, on_tray_state: Optional[Callable[[Tuple[int, int, int], str], None]] = None):
         self.on_tray_state = on_tray_state or (lambda _c, _t: None)
         self.cfg: Dict[str, Any] = load_config()
+        set_disable_thinking(bool(self.cfg.get("ai_disable_thinking", True)))
         self._cfg_lock = threading.RLock()
         self._running = True
 
@@ -531,6 +533,8 @@ class LumoBackendService:
                 wl = list(self.screen_guard.whitelist)
             self.cfg["screen_whitelist"] = wl
             cfg_snap = dict(self.cfg)
+
+        set_disable_thinking(bool(cfg_snap.get("ai_disable_thinking", True)))
 
         # 所有子引擎策略同步全部在释放 _cfg_lock 之后执行，彻底杜绝任何回调重入死锁！
         self.screen_guard.set_policy(
@@ -1314,8 +1318,7 @@ class LumoBackendService:
             "max_tokens": 8,
             "temperature": 0.0,
         }
-        if "deepseek" in url.lower() or mdl.lower().startswith("deepseek"):
-            body["thinking"] = {"type": "disabled"}
+        apply_no_thinking(body, url, mdl)
 
         t0 = time.perf_counter()
         try:

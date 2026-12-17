@@ -428,6 +428,7 @@
 
     // Voice & VP
     $("chk-ai-enabled").checked = c.ai_enabled !== false;
+    if ($("chk-ai-no-think")) $("chk-ai-no-think").checked = c.ai_disable_thinking !== false;
     $("chk-vp-strict").checked = !!c.vp_strict_owner;
     $("chk-gaze-boost").checked = c.gaze_boost !== false;
     $("chk-allow-clarify").checked = c.allow_clarify !== false;
@@ -1000,6 +1001,11 @@
 
     // AI Voice & TTS
     $("chk-ai-enabled").onchange = () => apiPost("/api/settings", { ai_enabled: $("chk-ai-enabled").checked });
+    $("chk-ai-no-think").onchange = async () => {
+      const on = $("chk-ai-no-think").checked;
+      await apiPost("/api/settings", { ai_disable_thinking: on });
+      showToast(on ? "已关闭深度思考" : "已开启深度思考", on ? "后续请求自动关闭 qwen3 / DeepSeek / GLM / 豆包的思考链，响应更快" : "模型将先深度思考再回答，响应会明显变慢");
+    };
     $("seg-dialog-mode").querySelectorAll("button").forEach((b) => {
       b.onclick = async () => {
         setSeg("seg-dialog-mode", b.dataset.val);

@@ -25,6 +25,7 @@ import wave
 
 from typing import Optional
 import requests
+from llm_thinking import apply_no_thinking
 try:
     from uia_harness import EarlyTranscriber
     HAS_EARLY_ASR = True
@@ -1615,8 +1616,7 @@ class AiVoiceGateway:
             "temperature": 0.45 if extra_system else 0.6,
         }
         # DeepSeek V4 / deepseek-flash 默认开启深度思考模式，语音对话场景需关闭以实现低延迟秒答
-        if "deepseek" in base_url.lower() or model.lower().startswith("deepseek"):
-            body["thinking"] = {"type": "disabled"}
+        apply_no_thinking(body, base_url, model)
 
         last_err = None
         resp = None
