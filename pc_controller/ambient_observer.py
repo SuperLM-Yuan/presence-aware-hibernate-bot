@@ -342,6 +342,8 @@ def _resolve_anchored_due_at(
                 if anchor_date is not None and anchor_date != now.date():
                     note = f"锚定「{anchor_str}」({anchor_date.strftime('%m-%d')})+「{rel_s[:16]}」→ {dt.strftime('%Y-%m-%d %H:%M')}"
                 return ts, note
+            if anchor_date is not None:
+                return None, f"锚定「{anchor_str}」({anchor_date.strftime('%m-%d')})+「{rel_s[:16]}」→ {dt.strftime('%Y-%m-%d %H:%M')}（已过期，自动跳过）"
         except Exception:
             pass
 
@@ -1256,19 +1258,33 @@ class AmbientScreenObserver:
             return []
 
     def _check_existing_reminder(self, content: str, due_ts: float) -> Tuple[str, Optional[Any]]:
-        """返回 ('new'|'duplicate'|'reschedule', matched_reminder)。"""
+        """返回 ('new'|'duplicate'|'reschedule', matched_reminder)。
+        同时结合语义向量相似度与核心中文短语（如“学生评教”“实习动员会”）重叠度，
+        确保正式通知给出更准确截止日期时能精准匹配已有提醒并自动改期覆盖。
+        """
         pending = self.memory_store.list_reminders(status="pending", limit=40)
         if not pending:
             return "new", None
         q_vec = compute_text_embedding(content)
+        _strip_re = re.compile(r"[\s，。！？,.!?（）()【】\[\]：:0-9\-/年月日点分时]+|按时|记得|参加|完成|进行|提交|截止|通知|工作|安排|提醒")
+        q_clean = _strip_re.sub("", content or "")
+        q_grams = {q_clean[i:i + 2] for i in range(max(0, len(q_clean) - 1))} if len(q_clean) >= 2 else set()
         best_rem = None
-        best_sim = 0.0
+        best_score = 0.0
         for r in pending:
             sim = float(np.dot(q_vec, compute_text_embedding(r.content)))
-            if sim > best_sim:
-                best_sim = sim
+            r_clean = _strip_re.sub("", r.content or "")
+            r_grams = {r_clean[i:i + 2] for i in range(max(0, len(r_clean) - 1))} if len(r_clean) >= 2 else set()
+            overlap = 0.0
+            shared = len(q_grams & r_grams)
+            if q_grams and r_grams:
+                min_sz = max(1, min(len(q_grams), len(r_grams)))
+                overlap = shared / min_sz
+            score = max(sim, overlap * 0.92 if shared >= 3 else 0.0)
+            if score > best_score:
+                best_score = score
                 best_rem = r
-        if best_rem is not None and best_sim >= 0.50:
+        if best_rem is not None and best_score >= 0.48:
             if abs(best_rem.due_at - due_ts) <= 180.0:
                 return "duplicate", best_rem
             return "reschedule", best_rem
@@ -1572,7 +1588,9 @@ class AmbientScreenObserver:
         except Exception:
             pass
         existing_block = (
-            "\n【以下日程已在用户列表里，如截图里的日程与它们是同一件事请直接忽略不要重复输出】\n"
+            "\n【以下日程已在用户列表里】\n"
+            "- 如果截图里的日程与下列某条是同一件事、且日期/时间一致 -> 请直接忽略不要重复输出；\n"
+            "- **重要（改期/正式通知更新）**：如果当前截图（尤其是正式通知文档/群公告/新消息）对下列某件事给出了**更准确的截止日期、具体时间范围或改期时间**（例如原提醒是 12-25，而正式通知明确评教时间为 12.16 至 1.8，截止 2027-01-08），**必须正常输出更新后的 reminder**（保持核心事项名一致如“按时完成学生评教”，写入新的精确 `due_iso`），系统会自动将其改期覆盖！\n"
             + "\n".join(existing_lines)
         ) if existing_lines else ""
 

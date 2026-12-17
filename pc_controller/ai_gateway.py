@@ -679,6 +679,50 @@ class AiVoiceGateway:
     def _is_pc_task_running(self) -> bool:
         return bool(self._bg_pc_running or (self.computer_ctrl is not None and self.computer_ctrl.is_busy))
 
+    def _build_natural_bg_ack(self, cmd_text: str) -> str:
+        """根据具体操作场景生成简短自然的真人感口语应答，告别千篇一律的固定话术。"""
+        s = (cmd_text or "").strip()
+        idx = int(time.time() * 10) % 2
+        if any(k in s for k in ("写一", "写首", "写篇", "写个", "新建", "出师表", "起草", "作文", "报告")):
+            if "出师表" in s or "抽诗表" in s or "初诗表" in s:
+                return ["好嘞，我这就去开文档给你写出师表，边写也能边聊！", "收到，马上去建文档写出师表，中途随时找我聊！"][idx]
+            return ["好嘞，我这就去开文档帮你写，过程中随时聊！", "收到，马上建好文档动笔写，有事随时叫我！"][idx]
+        if any(k in s for k in ("翻到", "翻一下", "搜索", "搜一下", "找一下", "查找", "会议消息", "聊天记录")):
+            if "微信" in s:
+                return ["好嘞，我去微信里帮你翻找一下！", "收到，马上帮你去微信里搜一下！"][idx]
+            return ["好嘞，我这就帮你找找看！", "收到，马上帮你搜一下！"][idx]
+        if any(k in s for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下", "看看")):
+            return ["好嘞，我这就帮你看看！", "收到，我看一眼马上告诉你！"][idx]
+        if any(k in s for k in ("放歌", "放首", "放一首", "播放", "音乐", "网易云")):
+            return ["好嘞，我这就去给你点首歌放上！", "收到，马上去帮你把音乐播起来！"][idx]
+        if any(k in s for k in ("首页", "主页", "返回", "回到")):
+            return ["好嘞，我帮你切回首页！", "收到，马上带你回首页！"][idx]
+        if any(k in s for k in ("登录", "登陆")):
+            return ["好嘞，我去帮你点一下登录！", "收到，马上帮你登录上去！"][idx]
+        if any(k in s for k in ("关闭", "关掉", "退出", "不保存", "取消")):
+            return ["好嘞，我这就帮你关掉！", "收到，马上帮你处理掉！"][idx]
+        if any(k in s for k in ("打开", "点开", "点一下", "点击")):
+            return ["好嘞，我这就帮你点开！", "收到，马上帮你弄开！"][idx]
+        return ["好嘞，我这就帮你去弄，过程中随时聊！", "收到，交给我去办，随时可以跟我说话！"][idx]
+
+    @staticmethod
+    def _trim_spoken_naturally(text: str, max_chars: int = 160) -> str:
+        """按自然句号/分号/逗号边界温和收尾，绝不在数字（如会议号 210848048）或词组中间硬截断！"""
+        s = (text or "").strip()
+        if len(s) <= max_chars:
+            return s
+        window = s[:max_chars]
+        # 优先在句末标点切分，保证语义完整
+        for sep in ("。", "！", "？", "；", "\n", "，", "、"):
+            pos = window.rfind(sep)
+            if pos >= max(28, int(max_chars * 0.45)):
+                return window[: pos + 1]
+        # 若恰巧切在连续数字/英文中间，往前退到非数字字母处
+        cut = max_chars
+        while cut > 24 and s[cut - 1].isalnum() and cut < len(s) and s[cut].isalnum():
+            cut -= 1
+        return s[:cut].rstrip("（([：:,，") + "。"
+
     def _launch_bg_computer_task(
         self,
         cmd_text: str,
@@ -699,8 +743,8 @@ class AiVoiceGateway:
                 return False, f"我还在后台忙着呢，{live}要我先停下来吗？"
             self._bg_pc_running = True
 
-        is_info_ask = any(k in (cmd_text or "") for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
-        ack_msg = "好嘞，我这就帮你看！" if is_info_ask else "好嘞，开始帮你弄啦，过程中你可以随时找我聊天！"
+        is_info_ask = any(k in (cmd_text or "") for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下", "翻到", "搜索", "找一下", "查一下", "会议"))
+        ack_msg = self._build_natural_bg_ack(cmd_text)
         prefix = f"[{target_name}] " if (target_name and len(self._conns) > 1) else ""
 
         def _bg_runner():
@@ -725,14 +769,9 @@ class AiVoiceGateway:
                 return
 
             if ok_pc:
-                if is_info_ask:
-                    spoken = msg
-                elif len(msg) <= 46:
-                    spoken = msg
-                else:
-                    spoken = msg[:68] + "…"
+                spoken = self._trim_spoken_naturally(msg, max_chars=220 if is_info_ask else 140)
             else:
-                spoken = msg[:85] + ("…" if len(msg) > 85 else "")
+                spoken = self._trim_spoken_naturally(msg, max_chars=110)
 
             icon = "✅" if ok_pc else "⚠️"
             if speak:
@@ -2147,7 +2186,7 @@ class AiVoiceGateway:
                             self.on_chat("ai", f"{prefix}{reply_v2}")
                             # 纯动作执行成功简报 0.0s“好啦！”；若为异步启动/口头停下/信息问答/提醒记忆，则完整读出自然口语！
                             _info_ask = any(k in text for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
-                            _keep_full = any(k in reply_v2 for k in ("提醒", "记忆", "开始帮你", "帮你看", "停下来", "后台"))
+                            _keep_full = self._is_pc_task_running() or any(k in reply_v2 for k in ("提醒", "记忆", "好嘞", "收到", "停下来", "后台"))
                             spoken_v2 = (
                                 "好啦！"
                                 if (ok_v2 and not _info_ask and not _keep_full and len(reply_v2) > 8)
@@ -2333,7 +2372,7 @@ class AiVoiceGateway:
             self.on_chat("ai", f"{prefix}{direct_reply}")
             # 纯动作执行成功简报 0.0s“好啦！”；异步启动/口头停下/信息问答/提醒记忆则完整播报自然口语！
             _info_ask = any(k in query for k in ("告诉我", "有什么", "哪些", "多少", "总结", "汇总", "念一下", "读一下"))
-            _keep_full = any(k in direct_reply for k in ("提醒", "记忆", "开始帮你", "帮你看", "停下来", "后台"))
+            _keep_full = self._is_pc_task_running() or any(k in direct_reply for k in ("提醒", "记忆", "好嘞", "收到", "停下来", "后台"))
             spoken_reply = (
                 "好啦！"
                 if (ok_v2 and not _info_ask and not _keep_full and len(direct_reply) > 8)
